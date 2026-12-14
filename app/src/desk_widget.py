@@ -27,6 +27,7 @@ import time
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import (
+    QAbstractAnimation,
     QEasingCurve,
     QObject,
     QPoint,
@@ -505,9 +506,12 @@ class _DockStripWindow(QWidget):
             self.show()
             self.raise_()
 
-    def show_at(self, side: str, rect: QRect) -> None:
+    def show_at(self, side: str, rect: QRect, opacity: float = 1.0) -> None:
         self._side = str(side or "")
         self.setGeometry(rect)
+        # 防穿屏模式下整卡在主窗里淡出、细条在这里淡入（反之亦然）。
+        # 透明度必须在 show() 之前设好，否则会先以不透明闪一帧。
+        self.setWindowOpacity(max(0.0, min(1.0, float(opacity))))
         if not self.isVisible():
             self.show()
         self.raise_()
@@ -2391,16 +2395,21 @@ class DeskWidget(FloatingWindow):
             self.whale_nest.set_active_rendering(True)
         if self._dock_side:
             self._dock_watch.start()
-            # 对齐到目标形态：动画半途隐藏过的话，别让它以半截进度显示出来
-            self._dock_progress = self._dock_target
-            self._apply_dock_frame()
-            self._sync_dock_rendering(self._dock_target > 0.5)
+            # 对齐到目标形态：动画半途隐藏过的话，别让它以半截进度显示出来。
+            # 但展开动画第一帧 show() 进来时动画正在跑，不能把进度直接跳到 target，
+            # 否则防穿屏模式的淡入会立刻结束、变成生硬弹出。
+            if self._dock_anim.state() != QAbstractAnimation.State.Running:
+                self._dock_progress = self._dock_target
+                self._apply_dock_frame()
+                self._sync_dock_rendering(self._dock_target > 0.5)
         self.reload()
 
     def hideEvent(self, event):  # noqa: N802
         if self._dock_strip_hiding:
             # 多屏防穿屏收起态：主窗藏起来换成屏内细条，但光标轮询与数据定时刷新必须继续跑
-            self._dock_anim.stop()
+            # 注意：这里不能 stop 动画。隐藏发生在收起动画最后一帧的 valueChanged 里，
+            # 在处理器内 stop() 后 QVariantAnimation 会卡在 Stopped，下一次 start() 也不再跑
+            # （实测收起有动画、展开却瞬间弹出）。让动画自然跑完，下次 start() 才正常。
             self._drop_overlay.set_active(False)
             self.whale_nest.set_active_rendering(False)
             super().hideEvent(event)
@@ -2415,6 +2424,8 @@ class DeskWidget(FloatingWindow):
         self._dock_hide_timer.stop()
         self._dock_anim.stop()
         self._dock_strip.hide()
+        self._dock_strip.setWindowOpacity(1.0)
+        self.setWindowOpacity(1.0)
         if self._dock_side:
             # 动画半途隐藏：对齐到目标形态，下次显示不会卡在半截
             self._dock_progress = self._dock_target
@@ -2677,7 +2688,8 @@ class DeskWidget(FloatingWindow):
         card = self.card.geometry()
         self._dock_in_screen = self._dock_invades_other_screen(self._dock_side, self._dock_avail)
         if self._dock_in_screen:
-            # 防穿屏模式：主窗永远留在当前屏内展开位（绝不越入相邻显示屏）
+            # 防穿屏模式：主窗永远留在当前屏内展开位（绝不越入相邻显示屏）。
+            # 不做位移，改用整卡淡出 + 屏内细条淡入的交叉过渡（见 _apply_in_screen_dock_fade）。
             exp_left = self._dock_card_left(1.0)
             exp_top = self._dock_card_top(1.0)
             self._dock_moving = True
@@ -2686,24 +2698,13 @@ class DeskWidget(FloatingWindow):
             finally:
                 self._dock_moving = False
             self._dock_grip.hide()
-            if self._dock_progress < 0.5:
-                if self.isVisible():
-                    self._dock_strip_hiding = True
-                    try:
-                        super().hide()
-                    finally:
-                        self._dock_strip_hiding = False
-                strip_rect = self._dock_strip_rect()
-                if not strip_rect.isNull():
-                    self._dock_strip.show_at(self._dock_side, strip_rect)
-            else:
-                self._dock_strip.hide()
-                if not self.isVisible() and self._shown_once:
-                    super().show()
-                    self.raise_()
+            self._apply_in_screen_dock_fade(self._dock_progress)
             return
 
         self._dock_strip.hide()
+        self._dock_strip.setWindowOpacity(1.0)
+        if self.windowOpacity() != 1.0:
+            self.setWindowOpacity(1.0)
         left = self._dock_card_left(self._dock_progress)
         top = self._dock_card_top(self._dock_progress)
         self._dock_moving = True
@@ -2712,6 +2713,36 @@ class DeskWidget(FloatingWindow):
         finally:
             self._dock_moving = False
         self._position_dock_grip()
+
+    def _apply_in_screen_dock_fade(self, progress: float) -> None:
+        """防穿屏模式的收起/展开过渡：主窗原地淡出，屏内细条同时淡入（反向同理）。
+
+        上下（左右）拼屏时整卡推不出屏幕——会露进隔壁屏。主窗因此只在展开位原地
+        改透明度，屏内 6px 细条在另一头交叉淡入；全程不移动窗口、不越界。
+        progress=1 是完整卡片，progress=0 是只剩细条。
+        """
+        progress = max(0.0, min(1.0, float(progress)))
+        if progress <= 0.001:
+            if self.isVisible():
+                self._dock_strip_hiding = True
+                try:
+                    super().hide()
+                finally:
+                    self._dock_strip_hiding = False
+            # 隐藏后把不透明度复位：下次普通 show() 不该以半透明/全透明露面
+            self.setWindowOpacity(1.0)
+        else:
+            if not self.isVisible() and self._shown_once:
+                super().show()
+                self.raise_()
+            self.setWindowOpacity(progress)
+        if progress >= 0.999:
+            self._dock_strip.hide()
+            self._dock_strip.setWindowOpacity(1.0)
+            return
+        strip_rect = self._dock_strip_rect()
+        if not strip_rect.isNull():
+            self._dock_strip.show_at(self._dock_side, strip_rect, opacity=1.0 - progress)
 
     def _position_dock_grip(self) -> None:
         # 只有快收完了才盖住卡片边缘：动画前半程还露着大半张卡，提前盖上很怪
@@ -2887,8 +2918,7 @@ class DeskWidget(FloatingWindow):
             # 开始收：按"光标现在是否已经压在条上"定 latch，免得刚收好就被自己弹回来
             self._dock_hover_latched = self._dock_hover_zone().contains(QCursor.pos())
         self._sync_dock_rendering(target > 0.5)
-        in_screen = self._dock_invades_other_screen(self._dock_side, self._dock_avail)
-        if abs(self._dock_progress - target) < 0.001 or not animate or in_screen:
+        if abs(self._dock_progress - target) < 0.001 or not animate:
             self._dock_anim.stop()
             self._dock_progress = target
             self._apply_dock_frame()
