@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIco
 
 from . import autostart, chat_handoff, config, dsh_control, hub, ipc, styles, theme, wordbook
 from .autostart_control import AutostartControl
+from .update_control import UpdateControl
 from .ball import ChatBall
 from .clipboard_snapshot import (
     ClipboardSnapshot,
@@ -293,6 +294,8 @@ class SelectionToolsApp(QObject):
         # 「dsh 开机自启动」开关：登记由 DSH 侧执行，这里只在设置页与 DSH 主机之间
         # 转发请求、接收权威回传（本进程不写注册表，影子文件只读，见 autostart_control.py）
         self.autostart_control = AutostartControl(self)
+        # 「划词插件自动更新」开关与手动检查：只控制 dsh-select-tools 插件仓库（见 update_control.py）
+        self.update_control = UpdateControl(self)
 
         self.capture = SelectionCapture(self.cfg, self)
         self.capture.finished.connect(self._on_capture_finished)
@@ -484,6 +487,9 @@ class SelectionToolsApp(QObject):
                 # Host 回传的权威自启状态（arg = on / off）→ 设置页复选框
                 # （登记由 Host 执行，本程序只显示它报来的权威值）
                 self.autostart_control.handle_state(arg)
+            elif name == "update-state":
+                # Host 回传的划词插件自动更新权威状态（arg = on / off，detail = 检查/更新结果）
+                self.update_control.handle_state(arg, detail)
             elif name == "quit":
                 self.quit()
             else:
@@ -538,6 +544,12 @@ class SelectionToolsApp(QObject):
         self.settings_window.autostart_sync_requested.connect(self.autostart_control.request_status)
         self.autostart_control.status_changed.connect(self.settings_window.apply_autostart_state)
         self.autostart_control.request_failed.connect(self.settings_window.mark_autostart_unsynced)
+        # 「划词插件自动更新」：只控制本插件仓库的 release 分支更新，不触碰 DSH 本体。
+        self.settings_window.auto_update_requested.connect(self.update_control.apply)
+        self.settings_window.auto_update_sync_requested.connect(self.update_control.request_status)
+        self.settings_window.update_check_requested.connect(self.update_control.check_now)
+        self.update_control.status_changed.connect(self.settings_window.apply_auto_update_state)
+        self.update_control.request_failed.connect(self.settings_window.mark_auto_update_unsynced)
 
         self.overlay.captured.connect(self._on_screenshot)
         self.overlay.cancelled.connect(self._on_overlay_cancelled)

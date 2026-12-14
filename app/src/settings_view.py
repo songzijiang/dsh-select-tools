@@ -88,6 +88,9 @@ class SettingsWindow(FloatingWindow):
     open_data_dir_requested = Signal()
     autostart_requested = Signal(bool)
     autostart_sync_requested = Signal()
+    auto_update_requested = Signal(bool)
+    auto_update_sync_requested = Signal()
+    update_check_requested = Signal(bool)
     ball_preview_changed = Signal(dict)
     ball_preview_reset = Signal()
     #: 点「试听」：用界面上当前（可能还没保存）的音色/语速念一句示例
@@ -109,6 +112,8 @@ class SettingsWindow(FloatingWindow):
         super().__init__(parent, rounded=True, non_activate=False)
         self.cfg = cfg
         self._autostart_authoritative = False
+        self._auto_update_authoritative = False
+        self._auto_update_detail = ""
         self._loading = False
         self._nav_buttons: list[tuple[QPushButton, QWidget]] = []
         self.setWindowTitle("Select Tools 设置")
@@ -411,6 +416,30 @@ class SettingsWindow(FloatingWindow):
         self.autostart_hint.setWordWrap(True)
         lay_notes.addWidget(self.autostart_hint)
 
+        self.cb_auto_update = ToggleSwitch("划词插件自动更新（仅跟踪 release 分支）")
+        self.cb_auto_update.toggled.connect(self._on_auto_update_toggled)
+        lay_notes.addWidget(self.cb_auto_update)
+
+        update_ops = QHBoxLayout()
+        update_ops.setSpacing(8)
+        self.check_update_button = GradientButton(
+            "检查划词插件更新", ghost=True, role="secondary", height=29, radius=8, font_size=11
+        )
+        self.check_update_button.clicked.connect(lambda: self.update_check_requested.emit(False))
+        self.upgrade_now_button = GradientButton(
+            "立即更新划词插件", ghost=True, role="secondary", height=29, radius=8, font_size=11
+        )
+        self.upgrade_now_button.clicked.connect(lambda: self.update_check_requested.emit(True))
+        update_ops.addWidget(self.check_update_button)
+        update_ops.addWidget(self.upgrade_now_button)
+        update_ops.addStretch(1)
+        lay_notes.addLayout(update_ops)
+
+        self.auto_update_hint = QLabel("")
+        self.auto_update_hint.setObjectName("Hint")
+        self.auto_update_hint.setWordWrap(True)
+        lay_notes.addWidget(self.auto_update_hint)
+
         # 单词本：只留统计与导出（查词自动收录，没有可调的开关）
         self.wordbook_hint = QLabel("")
         self.wordbook_hint.setObjectName("Hint")
@@ -704,6 +733,41 @@ class SettingsWindow(FloatingWindow):
         sync = "已与 DSH 主机同步" if self._autostart_authoritative else "尚未与 DSH 主机同步"
         self.autostart_hint.setText(f"开机自启动 DSH：{enabled} · {sync}")
 
+    def _on_auto_update_toggled(self, checked: bool) -> None:
+        if self._loading:
+            return
+        self._auto_update_authoritative = False
+        self.refresh_auto_update_hint()
+        self.auto_update_requested.emit(bool(checked))
+
+    def _set_auto_update_checked(self, enabled: bool, *, authoritative: bool, detail: str | None = None) -> None:
+        self._loading = True
+        try:
+            self.cb_auto_update.setChecked(bool(enabled))
+        finally:
+            self._loading = False
+        self._auto_update_authoritative = bool(authoritative)
+        if detail is not None and detail != "":
+            self._auto_update_detail = str(detail)
+        self.refresh_auto_update_hint()
+
+    def apply_auto_update_state(self, enabled: bool, authoritative: bool, detail: str = "") -> None:
+        self._set_auto_update_checked(enabled, authoritative=authoritative, detail=detail)
+
+    def mark_auto_update_unsynced(self, message: str = "") -> None:
+        self._auto_update_authoritative = False
+        self.refresh_auto_update_hint()
+        if message:
+            self.show_banner(message, "error")
+
+    def refresh_auto_update_hint(self) -> None:
+        enabled = "已开启" if self.cb_auto_update.isChecked() else "已关闭"
+        sync = "已同步" if self._auto_update_authoritative else "待同步"
+        parts = [f"划词插件自动更新：{enabled}（{sync}）"]
+        if self._auto_update_detail:
+            parts.append(self._auto_update_detail)
+        self.auto_update_hint.setText(" · ".join(parts))
+
     def _refresh_ball_labels(self) -> None:
         self.ball_size_value.setText(f"{self.slider_ball_size.value()} px")
         style_key = self.combo_ball_style.currentData() or "crystal"
@@ -766,6 +830,13 @@ class SettingsWindow(FloatingWindow):
             shadow = False
         self._set_autostart_checked(shadow, authoritative=False)
         self.autostart_sync_requested.emit()
+        try:
+            from . import update_control
+            u_enabled, u_detail = update_control.read_shadow()
+        except Exception:
+            u_enabled, u_detail = False, ""
+        self._set_auto_update_checked(u_enabled, authoritative=False, detail=u_detail)
+        self.auto_update_sync_requested.emit()
         self.workspace_edit.setText(str(cfg.get("workspace", "") or ""))
         self._refresh_workspace_hint()
         self.notes_path_edit.setText(str(cfg.get("notes_path", "") or ""))

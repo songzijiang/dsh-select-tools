@@ -162,6 +162,29 @@ def main() -> int:
           str(config.DEFAULTS.get("copy_popup_enabled")))
     check("Config 不再自动发现 Key", not hasattr(config, "discover_api_key"))
 
+    # ------------------------------------------- 5. 划词插件自动更新开关与手动检查按钮
+    check("存在「划词插件自动更新」开关与检查/立即更新按钮",
+          hasattr(win, "cb_auto_update")
+          and hasattr(win, "check_update_button")
+          and hasattr(win, "upgrade_now_button"))
+    toggled_events: list[bool] = []
+    check_events: list[bool] = []
+    win.auto_update_requested.connect(toggled_events.append)
+    win.update_check_requested.connect(check_events.append)
+    win.cb_auto_update.setChecked(True)
+    win.check_update_button.click()
+    win.upgrade_now_button.click()
+    app.processEvents()
+    check("切换自动更新开关发出 auto_update_requested(True)",
+          toggled_events == [True], str(toggled_events))
+    check("点击检查/立即更新发出 update_check_requested(False/True)",
+          check_events == [False, True], str(check_events))
+    win.apply_auto_update_state(True, True, "已是最新（release 18912ee）")
+    check("收到宿主权威回传后更新提示文案",
+          "已开启（已同步）" in win.auto_update_hint.text()
+          and "已是最新（release 18912ee）" in win.auto_update_hint.text(),
+          win.auto_update_hint.text())
+
     print(f"\n{'=' * 52}")
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     if FAIL:

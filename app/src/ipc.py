@@ -158,8 +158,19 @@ HOST_STATE_FILE = HOST_FILE
 #:                      **必须先走插件**：让插件用它的 supervisor 先停旧进程再拉起。
 #:                      本程序自己 kill 自己的话，插件手里那个 subprocess handle 会
 #:                      失效，它随后又把新的拉起一次 —— 结果同时跑两个实例。
-PLUGIN_COMMANDS = ("dsh-chat", "reload-desktop", "autostart-get", "autostart-set",
-                   "restart-self")
+#:   update-get      —— 查询「划词插件自动更新」开关与最近版本检查结果
+#:   update-set      —— 设置划词插件自动更新开关，arg = on / off（仅控制本插件）
+#:   update-check    —— 检查划词插件更新（arg = '' 只检查；arg = 'upgrade' 检查并更新）
+PLUGIN_COMMANDS = (
+    "dsh-chat",
+    "reload-desktop",
+    "autostart-get",
+    "autostart-set",
+    "restart-self",
+    "update-get",
+    "update-set",
+    "update-check",
+)
 
 #: 插件可能发来的命令（未列出的命令一律忽略并记日志，不抛异常）。
 KNOWN_COMMANDS = (
@@ -182,6 +193,9 @@ KNOWN_COMMANDS = (
     # 「dsh 开机自启动」的权威状态回传：arg = on / off（由 Host 在执行登记后投递，
     # 设置页据此更新复选框；本程序只读影子文件、从不写它，见 autostart_control.py）。
     "autostart-state",
+    # 「划词插件自动更新」的权威状态回传：arg = on / off，detail = 最近检查/更新结果
+    # （只控制 dsh-select-tools 本插件，见 update_control.py）。
+    "update-state",
     "quit",                 # 退出（插件卸载 / 请求重启时调用）
 )
 

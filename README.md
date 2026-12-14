@@ -368,7 +368,7 @@ python tools\toolbar_copy_test.py     # 复制按钮与剪贴板恢复的竞态�
 （如 `release/0.6`）。其它分支（`master`、`dev`、`feature/*`）一律无视，绝不自动切换。
 
 - 默认每 6 小时检查一次（首次检查在启动约 45 秒后），**默认 `autoUpdate: false`（仅检测并写日志提示，不自动拉取覆盖）**。
-- 如需自动升级，可在 `cordis.patch.yml` 中显式设置 `autoUpdate: true`，或随时运行 `/select-tools update` 手动升级：
+- 如需自动升级，可在**悬浮球设置 → 存储与启动**直接打开「划词插件自动更新」开关（同时提供「检查划词插件更新」与「立即更新划词插件」按钮），或在 `cordis.patch.yml` 中设置 `autoUpdate: true`，或运行 `/select-tools update` 手动升级：
   仅当工作区干净、且本地提交是远端提交的祖先（可快进）时执行：先停掉 Python 进程 → 复查工作区 → `git fetch` → 快进到该分支 → 重新拉起 Python。
 - 只在 `main` / `master` 或 `release*` 分支上升级；在 `dev`、`feature/*` 等分支上只记录日志，
   不自动切换分支。

@@ -115,6 +115,31 @@ export function apply(ctx, rawConfig) {
       ipc.sendCommand('autostart-state', status.arg, status.detail)
       return
     }
+    if (cmd === 'update-get' || cmd === 'update-set') {
+      // 划词插件自动更新开关（Python 设置页）。Host 写 $DSH_HOME/select-tools-update.json，
+      // 再把权威状态与最近检查摘要经 update-state 回传给设置页。
+      const status = cmd === 'update-set' ? updater.setAutoUpdate(arg === 'on') : updater.describe()
+      if (cmd === 'update-set') log.info(`设置划词插件自动更新：${status.enabled ? '开' : '关'}`)
+      ipc.sendCommand('update-state', status.arg, status.detail)
+      return
+    }
+    if (cmd === 'update-check') {
+      // 划词插件设置页点「检查更新 / 立即更新」：arg='upgrade' 时尝试快进升级，否则只检查。
+      const doUpgrade = arg === 'upgrade'
+      const current = updater.describe(doUpgrade ? '正在检查并更新划词插件…' : '正在检查划词插件更新…')
+      ipc.sendCommand('update-state', current.arg, current.detail)
+      const job = doUpgrade ? updater.checkAndUpgrade({ manual: true }) : updater.checkOnly()
+      void job
+        .then((result) => {
+          const latest = updater.describe(result?.message || '')
+          ipc.sendCommand('update-state', latest.arg, latest.detail)
+        })
+        .catch((error) => {
+          const latest = updater.describe(`检查失败：${error?.message ?? error}`)
+          ipc.sendCommand('update-state', latest.arg, latest.detail)
+        })
+      return
+    }
     if (cmd === 'restart-self') {
       // 悬浮球右键「重启划词工具」（2026-12-01 用户要求）：Python 请宿主把本进程重启一遍。
       // **必须走 supervisor**：它先 sendCommand('quit') 再 terminate、等旧进程退干净，
@@ -219,7 +244,7 @@ export function apply(ctx, rawConfig) {
                   state.lastUpgradeAt
                     ? `最近升级：${state.lastUpgradeAt}（${String(state.lastUpgradeFrom ?? '').slice(0, 8)} → ${String(state.lastUpgradeTo ?? '').slice(0, 8)}）`
                     : '最近升级：无',
-                  `自动升级：${config.autoUpdate === true ? '开' : '关'}，间隔 ${label}`,
+                  `自动升级：${updater.isAutoUpdateEnabled() ? '开' : '关'}，间隔 ${label}`,
                 ].filter(Boolean)
                 return { kind: 'success', text: lines.join('\n') }
               }
