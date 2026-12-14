@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Select tools, calendar, todos & favorites",
+    "description": "One plugin, two halves: the floating-ball select-tools app (selection & screenshot translation, polish, recording, send-to-DSH, desktop widget) and a sidebar panel for calendar, todos, and favorites — CalDAV events plus a todo file and favorites folder synced over WebDAV (a local Obsidian vault is also supported). Events in the Contact birthdays calendar can edit the matching contact directly; everything is available to the agent through tools.",
+    "detail": "docs/DETAIL.md"
+  }
+}

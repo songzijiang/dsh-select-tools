@@ -1,0 +1,48 @@
+球头像素材：大肥鱼（鲸鱼娘）纯 2D 日系赛璐璐 24fps 真动画透明素材
+
+设计风格：纯正 2D 日系平涂赛璐璐鲸鱼娘（大肥鱼）形象，由 12 段 1280×720 / 24fps
+纯绿幕 2D 动画视频经无损色度抠图与严格 Despill 制作，保持清爽纯透明悬浮球风格与统一头身比。
+
+一、动作动图（240×240 / 24fps 32-bit 真彩透明 Animated WebP）
+
+  文件                      帧数 / 周期      动作内容
+  ------------------------  ---------------  ------------------------------------------------------
+  orb-avatar-idle.webp      240 帧 / 10.0s   闲置 A：深海呼吸、温柔闭眼打瞌睡、透明水泡浮升
+  orb-avatar-wait.webp      240 帧 / 10.0s   闲置 B：歪头右看食指点腮、俏皮单眼 wink、左看好奇
+  orb-avatar-think.webp     240 帧 / 10.0s   思考 A：手托下巴沉思、思考泡泡与清晰白色问号
+  orb-avatar-busy.webp      240 帧 / 10.0s   思考 B / 跑工具：双手敲击操作、头顶双咬合齿轮旋转闪星
+  orb-avatar-happy.webp     240 帧 / 10.0s   悬停 A：灿烂弯月笑眼、热情挥手、飘浮小心心与星光
+  orb-avatar-jump.webp      240 帧 / 10.0s   悬停 B / 完成欢呼：蓄力蹦跳摇鲸鱼尾、星星眼、星环彩带
+  orb-avatar-failed.webp    240 帧 / 10.0s   失败 / 中断：委屈含泪攥拳、头顶软萌小乌云细雨与叹气
+  orb-avatar-sleep.webp     240 帧 / 10.0s   深度熟睡：闭眼呼吸、渐大鼻涕泡呼吸起伏、破开水花回落（无缝循环）
+  orb-avatar-pet.webp        96 帧 /  4.0s   摸头杀：眯眼脸红甜笑、呆毛摇晃、小心心浮升（无缝循环）
+  orb-avatar-poke.webp       96 帧 /  4.0s   戳脸：受惊感叹 → 鼓包子腮帮 → 害羞破功甜笑（无缝循环）
+  orb-avatar-drag.webp       96 帧 /  4.0s   拖拽拎起：> < 闭眼慌张摆小手、悬空摇晃（无缝循环）
+  orb-avatar-snack.webp      96 帧 /  4.0s   投喂小鱼干：抱金黄鲷鱼烧啃咬鼓腮嚼嚼闪星（无缝循环）
+
+二、兜底与应用图标
+
+  orb-avatar.webp           240 帧 / 10.0s   240×240 真彩透明兜底动图（与 idle 一致）
+  orb-avatar.gif            120 帧 / 10.0s   240×240 兼容兜底 GIF（12fps）
+  select-tools-256.png      256×256          2D 赛璐璐鲸鱼娘应用图标
+  select-tools.ico          9 尺寸           多尺寸 Windows 应用图标
+
+三、源视频与生成方式（可复现）
+
+  许可：本目录的素材是「大肥鱼」社区二创形象，按 CC BY-NC-SA 4.0 使用（非商用）；
+  仓库根的 MIT 只覆盖代码，不覆盖这里的角色形象与动图。
+
+  生成源视频（1280×720 绿幕 mp4）与精灵表/原图不随本仓库分发，以控制 clone 体积；
+  运行时只需要本目录下的 orb-avatar-*.webp / *.gif。本地保留的源视频应放在
+  `app/tools/whale_videos/{idle,wait,thinking,busy,happy,jump,failed,sleep,pet,poke,drag,snack}.mp4`，
+  该目录已被 .gitignore 忽略，重新生成时自行放入即可。
+  生成脚本：`app/tools/build_video_avatars.py`（依赖 ffmpeg + NumPy + Pillow）
+    · ffmpeg 原始 24fps 逐帧解帧（不降帧、不硬切）；
+    · 基于首帧人物水平中心锁定统一 760px 取景框，确保 12 套状态切换时人物比例 100% 一致；
+    · `G - max(R, B)` 绿幕色度精抠 + 严格 Despill 清除发丝呆毛与气泡边缘绿溢；
+    · 导出 240×240 真彩 32-bit RGBA 透明 Animated WebP；
+    · `src/ball.py` 绘制已开启 `QPainter.SmoothPixmapTransform`，100%~200% DPI 均锐利丝滑。
+
+用法：
+  · 重新生成全部 12 套：在 `app/` 目录运行 `python tools/build_video_avatars.py`；
+  · 替换后重启划词工具（如在 dsh 执行 `/select-tools restart`）即可生效。

@@ -1,0 +1,69 @@
+# dsh-select-tools bundle
+#
+# 一个插件、两个界面入口：划词/截图工具（Python/PySide6 常驻进程，悬浮球）+
+# 侧栏「日历 · 待办 · 收藏」面板（原 dsh-personal-hub，已并入本包 lib/hub/）。
+#
+# 宿主半边（index.mjs）做五件事：
+#   1. 拉起并守护 Python 进程；
+#   2. 转发命令；
+#   3. 把「联系大肥鱼」的交接内容直接投进 Desktop 端会话（进程内调用 sessionController）；
+#   4. 「刷新 DSH」：登记待刷新标记（同源路由 /api/select-tools/reload-watch），
+#      由 client 半边（lib/client.js，跑在 dsh 页面里）轮询到之后 location.reload()。
+#      宿主插件不在 Electron 主进程里、拿不到 BrowserWindow，所以刷新必须由界面自己发起；
+#   5. 日历 · 待办 · 收藏（lib/hub/host.mjs）：CalDAV 行程 + 「联系人生日」事件反查联系人 +
+#      WebDAV 双向同步 + 面板路由 /api/select-tools/hub +
+#      工具 caldav_calendar / hub_todo / hub_favorites / hub_storage。
+#
+# 配置项全部可在此处改；`patchReload: live` 下改完即时生效（不需要重启 DSH）。
+# 注意：client 半边（lib/client.js + package.json 的 dsh.client）是启动时组装进客户端
+#       模块图的，改它必须重启 DSH 才生效。
+- insert:
+    - id: dsh-select-tools
+      name: dsh-select-tools
+      config:
+        # 总开关：false = 完全不拉起划词工具，也不启用日历·待办·收藏（连同侧栏入口）
+        enabled: true
+        # ---- 划词工具（Python 常驻进程）----
+        # appDir / pythonPath / workspace 都走默认推导（见 lib/config.js），换机器不用改：
+        #   appDir     = 插件自带的 app/（按插件实际安装位置算）
+        #   pythonPath = PATH 里的 pythonw；找不到时回退 ctx.subprocess.resolveExecutable()
+        #   workspace  = 优先用插件附近**已经存在**的 dsh-select-chat（形如
+        #                <插件安装目录>/../../dsh-select-chat），没有才用 ~/.dsh-select-tool-chat。
+        #                划词记录 / 笔记 / 「联系大肥鱼」的会话都落在这个目录，
+        #                并且这个值会作为 SELECT_TOOLS_WORKSPACE 注入 Python 进程。
+        # 需要覆盖时在这里补上对应键即可，例如：
+        # pythonPath: 'C:/path/to/pythonw.exe'
+        # 侧栏分组名（首次登记工作区时使用；用户改过就不会覆盖）
+        workspaceTitle: '划词助手'
+        # 守护：进程退出后重启的退避基数与上限
+        restartDelayMs: 3000
+        maxRestarts: 20
+        # Python → 插件 的请求目录轮询间隔
+        pollIntervalMs: 2000
+        # ---- 版本检测（lib/updater.js）----
+        # 只跟踪本仓库的 release / release/* 分支，其它分支一律无视。
+        # autoUpdate=false 时只检测并写日志，不升级；升级前会停掉 Python 进程，
+        # 升级后自动拉起。宿主侧 JS 改动要重启 DSH 才生效。
+        autoUpdate: true
+        updateCheckIntervalMs: 21600000
+        # ---- 日历 · 待办 · 收藏 ----
+        # 这里只是**首次默认值**；面板（设置选项卡）里保存的选择优先，存在
+        # $DSH_HOME/dsh-personal-hub.json。凭据不写在这里（配置层会被其它插件与升级共用）：
+        #   日历密码 $DSH_HOME/dsh-caldav-calendar.json（生日反查联系人复用）
+        #   WebDAV 密码 $DSH_HOME/dsh-personal-hub-webdav.json
+        serverUrl: ''
+        username: ''
+        # 存储后端：webdav（云同步，默认）或 obsidian（本机 vault）
+        backend: webdav
+        webdavRemoteDir: daily
+        todoFile: 收件箱.md
+        favoritesDir: 收藏
+# entry 级依赖声明：ctx.interval / ctx.timeout 属于 timer 服务，路由与工具分别属于
+# webServer / tools 服务。（插件的 index.mjs 里也导出了同名的 `inject`；这里再写一遍是
+# 为了让已在运行的宿主在 patch 层就能补上依赖，不必等重载插件模块。）
+- id: dsh-select-tools
+  inject:
+    - subprocess
+    - timer
+    - webServer
+    - tools

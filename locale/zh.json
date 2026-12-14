@@ -1,0 +1,12 @@
+{
+  "meta": {
+    "title": "划词工具 · 日历待办收藏",
+    "description": "DSH 划词与截图助手 + 侧栏「日历 · 待办 · 收藏」中心：划词翻译、润色、截图 OCR、智能记录、桌面小组件、一键发给 DSH 会话，以及支持 CalDAV / WebDAV 双向同步的日程、待办与收藏面板。",
+    "detail": "docs/DETAIL.md"
+  },
+  "commands": {
+    "select-tools": {
+      "description": "控制桌面划词工具（状态 / 截图 / 翻译 / 记录 / 笔记 / 待办与日程 / 设置 / 重启 / 退出）"
+    }
+  }
+}

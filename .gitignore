@@ -1,0 +1,28 @@
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+*.spec
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 运行时数据、日志与本地配置
+*.log
+*.tmp
+.tmp*/
+.env
+.env.*
+.DS_Store
+Thumbs.db
+data/
+
+# 本地备份
+*.bak-*
+
+# 生成源素材：不随仓库分发（clone 体积），重新生成见 app/assets/orb-avatar.SOURCE.txt
+app/tools/whale_videos/
+app/tools/whale_sprites/
+app/tools/whale_sources/

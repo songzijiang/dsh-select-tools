@@ -1,0 +1,66 @@
+{
+  "name": "dsh-select-tools",
+  "version": "0.6.0",
+  "type": "module",
+  "description": "DSH 划词截图助手与日历 · 待办 · 收藏中心：托管桌面划词与悬浮球工具，支持划词翻译、润色、智能记录与一键发送至 DSH 会话，并在侧边栏提供 CalDAV 日历与 WebDAV 双向同步待办/收藏面板及 Agent 工具",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/songzijiang/dsh-select-tools.git"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "select-tools",
+    "划词",
+    "截图",
+    "翻译",
+    "ocr",
+    "calendar",
+    "caldav",
+    "carddav",
+    "birthday",
+    "todo",
+    "webdav"
+  ],
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "files": [
+    "index.mjs",
+    "lib",
+    "locale",
+    "docs",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "app/run.py",
+    "app/requirements.txt",
+    "app/start.bat",
+    "app/src/*.py",
+    "app/assets/dsh-control.ps1",
+    "app/assets/check-white.svg",
+    "app/assets/select-tools-256.png",
+    "app/assets/select-tools.ico",
+    "app/assets/orb-avatar-*.webp",
+    "app/assets/orb-avatar.SOURCE.txt"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}

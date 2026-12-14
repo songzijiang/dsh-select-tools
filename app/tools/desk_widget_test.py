@@ -1,0 +1,854 @@
+# -*- coding: utf-8 -*-
+"""桌面小组件（src/desk_widget.py）的行为回归。
+
+覆盖 2026-12-01 用户要求「简约、能常驻的待办/日历/收藏桌面小组件」落地时的几条关键行为：
+
+1. 只列**未完成**待办，超出上限时给出「还有 N 条」；
+2. 勾一条只改文件里那一行（序号含已完成项，与面板同一套；``expect`` 防止错位改错行）；
+3. 写回失败时界面要回滚复选框，不能让人以为改成功了；
+4. 连着勾两条都要生效：写回后的刷新不能被丢弃，列表签名也不能被提前推进；
+5. 已经过去的日程不占位置（只显示"接下来"）；
+6. 位置记忆写进配置，越界坐标回落到屏幕内（不抛错）；
+7. 换主题、空数据都不炸；
+8. 贴边收起（QQ 风格）与图钉：卡片轮廓吸附判定、收起只剩一条细边、
+   贴边态不把屏外坐标落盘、钉住后不吸附、启动恢复上次的收起形态。
+
+完全离线：``DSH_HOME`` 指到临时目录，``hub.read_events`` 用假数据，不碰真实账号。
+
+用法：python tools/desk_widget_test.py
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+TMP = ROOT / ".tmp-deskwidget"
+shutil.rmtree(TMP, ignore_errors=True)
+FAKE_HOME = TMP / "dsh-fake"
+CACHE = FAKE_HOME / "dsh-hub-cache"
+CACHE.mkdir(parents=True, exist_ok=True)
+os.environ["DSH_HOME"] = str(FAKE_HOME)
+os.environ["SELECT_TOOLS_DATA_DIR"] = str(TMP / "data")
+os.environ["SELECT_TOOLS_AUTOSTART_STATE"] = str(TMP / "autostart.json")
+
+TODO_FILE = CACHE / "收件箱.md"
+TODO_TEXT = "\n".join([
+    "- [ ] 第一条 📅 2026-12-02 20:00",
+    "- [x] 已完成的第二条",
+    "- [ ] 第三条",
+    "- [ ] 第四条 带 [[双链|显示]] 与 **加粗**",
+    "- [ ] 第五条",
+    "- [ ] 第六条",
+    "- [ ] 第七条",
+    "- [ ] 第八条",
+    "- [ ] 第九条",
+    "- [ ] 第十条",
+    "",
+])
+TODO_FILE.write_text(TODO_TEXT, encoding="utf-8")
+(FAKE_HOME / "dsh-personal-hub.json").write_text(
+    '{"backend": "webdav", "webdavRemoteDir": "daily", "todoFile": "收件箱.md",'
+    ' "favoritesDir": "收藏"}', encoding="utf-8")
+(FAKE_HOME / "dsh-hub-cache" / "收藏").mkdir(parents=True, exist_ok=True)
+
+PASS: list[str] = []
+FAIL: list[str] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    (PASS if ok else FAIL).append(name)
+    print(f"{'✅' if ok else '❌'} {name}{(' — ' + detail) if detail else ''}")
+
+
+def text_of(widget) -> str:
+    """取一行/一个标签的显示文字。
+
+    ``_Row`` 用了 ``self.text`` 这个**属性**存原文（与 hub_view 的 _Row 一致），
+    会把 QLabel 的 ``text()`` 方法遮住 —— 所以这里两种都要兼容。
+    """
+    if widget is None:
+        return ""
+    value = getattr(widget, "text", "")
+    return value() if callable(value) else str(value)
+
+
+def labels_of(widget) -> list[str]:
+    from PySide6.QtWidgets import QLabel
+
+    if widget is None:
+        return []
+    return [label.text() for label in widget.findChildren(QLabel)]
+
+
+def main() -> int:
+    from PySide6.QtWidgets import QApplication
+
+    from src import hub, styles
+
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    styles.apply_theme("dark")
+
+    from src import desk_widget as dw
+
+    class FakeCfg:
+        """只实现 DeskWidget 用到的那几个接口（真配置不参与测试）。"""
+
+        def __init__(self):
+            self._data = {}
+
+        def get(self, key, default=None):
+            return self._data.get(key, default)
+
+        def __setitem__(self, key, value):
+            self._data[key] = value
+
+        def save(self):
+            return True
+
+    now = datetime.now()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def fake_events() -> dict:
+        return {"calendars": ["测试"], "discovered": ["测试"], "days": 7, "at": time.time(),
+                "events": [
+                    # 过去的事件：不该出现
+                    {"summary": "上周的旧会议", "start": (today - timedelta(days=3)).isoformat(timespec="minutes"),
+                     "end": "", "all_day": False, "location": "", "calendar": "测试"},
+                    # 正在进行的：留着
+                    {"summary": "进行中的会", "start": now.isoformat(timespec="minutes"),
+                     "end": "", "all_day": False, "location": "", "calendar": "测试"},
+                    {"summary": "明天的评审", "start": (today + timedelta(days=1, hours=9)).isoformat(timespec="minutes"),
+                     "end": "", "all_day": True, "location": "", "calendar": "测试"},
+                ]}
+
+    hub.read_events = lambda cfg=None, days=7, cache=True: fake_events()
+
+    def build() -> "dw.DeskWidget":
+        cfg = FakeCfg()
+        widget = dw.DeskWidget(cfg)
+        widget.reload = lambda force=False: None     # showEvent 别真去读
+        widget._reload_lists = lambda *a, **k: None  # 勾选后的后台重读由测试自己按需触发
+        widget.show()
+        widget._on_loaded(dw._read_all(cfg))
+        app.processEvents()
+        return widget
+
+    widget = build()
+
+    # ---------------------------------------------------------------- 1. 待办
+    rows = [widget.todo_section.rows.itemAt(i).widget()
+            for i in range(widget.todo_section.rows.count())]
+    task_rows = [w for w in rows if w is not None and getattr(w, "task_index", -1) >= 0]
+    check("只列未完成的待办", len(task_rows) == dw.MAX_TODOS,
+          f"{len(task_rows)} 行 / 文件里未完成 9 条")
+    check("已完成条目不出现", all(w.task_index != 1 for w in task_rows))
+    check("超出上限给出「还有 N 条」",
+          any(text_of(w) == "还有 2 条" for w in rows),
+          str([text_of(w) for w in rows if "还有" in text_of(w)]))
+    check("行尾 📅 标记拆到右边，不占标题",
+          task_rows[0].title.full_text() == "第一条" and task_rows[0].raw_text.endswith("20:00"))
+
+    # ---------------------------------------------------------------- 2. 日程
+    event_texts = [widget.event_section.rows.itemAt(i).widget().title.full_text()
+                   for i in range(widget.event_section.rows.count())
+                   if widget.event_section.rows.itemAt(i).widget() is not None
+                   and hasattr(widget.event_section.rows.itemAt(i).widget(), "title")]
+    check("过去的事件不显示", not any("旧会议" in text for text in event_texts), str(event_texts))
+    check("进行中 / 即将到来的日程显示", any("进行中的会" in t for t in event_texts)
+          and any("明天的评审" in t for t in event_texts), str(event_texts))
+    check("全天事件标「全天」",
+          any("全天" in labels_of(widget.event_section.rows.itemAt(i).widget())
+              for i in range(widget.event_section.rows.count())),
+          str([labels_of(widget.event_section.rows.itemAt(i).widget())
+               for i in range(widget.event_section.rows.count())]))
+
+    # ---------------------------------------------------------------- 3. 勾选写回
+    # 界面上只有前 MAX_TODOS 条：最后一条是「第八条」（文件里的 index 7）
+    target = task_rows[-1]
+    widget._on_todo_toggled(target, True)
+    widget._write_thread.join(10)                 # 写回在后台线程
+    app.processEvents()
+    after = TODO_FILE.read_text(encoding="utf-8")
+    expected = TODO_TEXT.replace("- [ ] 第八条", "- [x] 第八条")
+    check("勾选只改目标行", after == expected, f"index={target.task_index}")
+
+    # 2026-12-08 用户截图：「勾掉一条后最下方多出一行」。真因是半透明分层窗口漏刷的残影，
+    # 但有两个点会周期性复发，这里一起盯住：删行时不能留下游离的顶层控件；
+    # 列表重排后必须整窗重画，否则被删那一行的旧像素会留在原处。
+    widget._on_loaded(dw._read_all(widget.cfg))   # 模拟写回后的重读
+    app.processEvents()
+    # 脱离父子关系后排队删除的行会短暂成为顶层窗口：**可见的**那种会在桌面上闪一行幽灵。
+    stray = [w for w in QApplication.topLevelWidgets()
+             if isinstance(w, dw._Row) and w.isVisible()]
+    check("删行后没有游离的顶层行控件", not stray, str([w.text for w in stray]))
+
+    paints: list[int] = []
+    real_repaint = widget.repaint
+
+    def counting_repaint(*args, **kwargs):
+        paints.append(1)
+        return real_repaint(*args, **kwargs)
+
+    widget.repaint = counting_repaint
+    try:
+        widget._render()
+    finally:
+        widget.repaint = real_repaint
+    check("重排后整窗重画（否则留残影）", bool(paints), f"{len(paints)} 次")
+
+    # 写回失败不能装作成功：文件不动，而且要立刻重读把界面拉回真相
+    reloads: list[bool] = []
+    widget._reload_lists = lambda *a, **k: reloads.append(True)
+    original = TODO_FILE.read_text(encoding="utf-8")
+    live_rows = [row for row in (widget.todo_section.rows.itemAt(i).widget()
+                                 for i in range(widget.todo_section.rows.count()))
+                 if row is not None and getattr(row, "task_index", -1) >= 0]
+    bad_row = live_rows[0]
+    bad_row.raw_text = "这一行已经不存在了"        # 序号对不上 = 失败
+    widget._on_todo_toggled(bad_row, True)
+    widget._write_thread.join(10)
+    app.processEvents()
+    check("写回失败不动文件", TODO_FILE.read_text(encoding="utf-8") == original)
+    check("写回失败会重读（界面回到真实状态）", bool(reloads), str(reloads))
+    widget.reload = lambda force=False: None
+    widget._reload_lists = lambda *a, **k: None
+
+    # ------------------------------------------------- 3b. 连点两条待办
+    # 2026-12-14 用户反馈：勾掉一条会"卡一下"；连着勾两条，第二条不生效。
+    # 根因：写回后的刷新被 _busy 挡掉且不补，随后签名又被推进到"已包含第二次写入"，
+    # 2 秒轮询再也发现不了差异。这里把后台读放慢，稳定制造出重叠窗口。
+    saved_todo = TODO_FILE.read_text(encoding="utf-8")
+    TODO_FILE.write_text("- [ ] 甲\n- [ ] 乙\n- [ ] 丙\n", encoding="utf-8")
+
+    real_read_todos = hub.read_todos
+    real_read_events = hub.read_events
+
+    def slow_read_todos(cfg=None, limit=500):
+        data = real_read_todos(cfg, limit)      # 先读旧文件再拖时间：模拟"读回来的是旧数据"
+        time.sleep(0.3)
+        return data
+
+    def slow_events(cfg=None, days=7, cache=True):
+        time.sleep(0.2)
+        return {"calendars": [], "discovered": [], "days": days, "at": time.time(),
+                "events": []}
+
+    hub.read_todos = slow_read_todos
+    hub.read_events = slow_events
+    racer = dw.DeskWidget(FakeCfg())
+    racer.reload = lambda force=False: None
+    racer.show()
+    racer._on_loaded(dw._read_all(racer.cfg))
+    app.processEvents()
+    racer.reload = lambda force=False: dw.DeskWidget.reload(racer, force)
+
+    def titles_todo(w) -> list:
+        return [row.title.full_text()
+                for row in (w.todo_section.rows.itemAt(i).widget()
+                            for i in range(w.todo_section.rows.count()))
+                if row is not None and getattr(row, "task_index", -1) >= 0]
+
+    def wait_lists(w, timeout: float = 10.0) -> None:
+        deadline = time.time() + timeout
+        while (w._busy or w._lists_busy) and time.time() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+
+    racer_rows = [row for row in (racer.todo_section.rows.itemAt(i).widget()
+                                  for i in range(racer.todo_section.rows.count()))
+                  if row is not None and getattr(row, "task_index", -1) >= 0]
+    first, second = racer_rows[0], racer_rows[1]
+    first_title, second_title = first.title.full_text(), second.title.full_text()
+
+    racer._on_todo_toggled(first, True)
+    check("勾中的行立刻消失（乐观更新，不等写盘）",
+          first_title not in titles_todo(racer), str(titles_todo(racer)))
+    racer._write_thread.join(10)
+    app.processEvents()                     # 第一次写回 → 后台列表刷新开跑（慢 0.3s）
+    check("第一次写回的刷新已经开始", bool(racer._lists_busy))
+
+    racer._on_todo_toggled(second, True)
+    racer._write_thread.join(10)
+    app.processEvents()                     # 第二次写回：此刻刷新还在跑，旧实现会把这次吞掉
+    wait_lists(racer)
+
+    text_now = TODO_FILE.read_text(encoding="utf-8")
+    taken = titles_todo(racer)
+    check("连点两条：文件里两条都勾上了",
+          "- [x] 甲" in text_now and "- [x] 乙" in text_now, repr(text_now))
+    check("连点两条：界面两条都不再显示",
+          first_title not in taken and second_title not in taken, str(taken))
+
+    # 写回过程中不该把签名推进到"已包含写入"，否则之后的外部改动会被漏掉
+    raw_now = TODO_FILE.read_text(encoding="utf-8")
+    TODO_FILE.write_text(raw_now.replace("- [ ] 丙", "- [x] 丙"), encoding="utf-8")
+    racer._check_list_changes()
+    wait_lists(racer)
+    check("写入间隙之后，外部改动仍能被轮询发现",
+          "丙" not in titles_todo(racer), str(titles_todo(racer)))
+
+    hub.read_todos, hub.read_events = real_read_todos, real_read_events
+    racer.hide()
+    TODO_FILE.write_text(saved_todo, encoding="utf-8")
+
+    # ------------------------------------------------- 4. 待办 / 收藏 两页（选项卡）
+    check("默认在待办页", widget.todo_section.isVisible() and not widget.favorite_section.isVisible(),
+          f"todo={widget.todo_section.isVisible()} fav={widget.favorite_section.isVisible()}")
+    check("选项卡带条数", widget._tab_buttons["todo"].text().startswith("待办"),
+          widget._tab_buttons["todo"].text())
+    widget.set_list_tab("todo")
+    app.processEvents()
+    height_todo = widget.sizeHint().height()
+    widget.set_list_tab("favorite")
+    app.processEvents()
+    check("切到收藏页", widget.favorite_section.isVisible() and not widget.todo_section.isVisible())
+    check("切页会记住", widget.cfg.get("desk_widget_tab") == "favorite",
+          str(widget.cfg.get("desk_widget_tab")))
+    # 2026-12-01 用户反馈"下面一大块空白"：列表区不再预留最小高度，高度跟着内容走，
+    # 所以收藏页（内容少）只会更矮，不会为了对齐待办页而留白。
+    check("切页后高度跟着内容走（不留白）",
+          widget.sizeHint().height() <= height_todo,
+          f"收藏页 {widget.sizeHint().height()} vs 待办页 {height_todo}")
+    widget.set_list_tab("todo")
+
+    # ------------------------------------------------- 5. 新增待办（列表下的输入行）
+    # 2026-12-01 用户要求「小组件要可以增加待办」：待办页底部常驻一个输入行，回车即写。
+    check("待办页有输入行", widget.todo_input.isVisible(), widget.todo_input.placeholderText())
+    widget.todo_input.setText("   ")                 # 空输入不写文件（只把焦点放回去）
+    widget._add_todo()
+    widget.todo_input.setText("  新加的一条 带空格 ")
+    widget._add_todo()
+    widget._write_thread.join(10)                    # 写回在后台线程
+    app.processEvents()
+    added = TODO_FILE.read_text(encoding="utf-8")
+    check("回车新增写进待办文件", "- [ ] 新加的一条 带空格" in added,
+          str(added.splitlines()[-3:]))
+    check("新增后输入框清空", widget.todo_input.text() == "", repr(widget.todo_input.text()))
+
+    # 写失败要把原文放回输入框 —— 不能把用户刚打的字吞掉
+    real_add = hub.add_todo
+
+    def boom(cfg, text):
+        raise RuntimeError("磁盘满了")
+
+    hub.add_todo = boom
+    try:
+        widget.todo_input.setText("会失败的一条")
+        widget._add_todo()
+        widget._write_thread.join(10)
+        app.processEvents()
+    finally:
+        hub.add_todo = real_add
+    check("新增失败把原文放回输入框", widget.todo_input.text() == "会失败的一条",
+          repr(widget.todo_input.text()))
+    check("新增失败不写文件", "会失败的一条" not in TODO_FILE.read_text(encoding="utf-8"))
+    widget.todo_input.clear()
+
+    widget.set_list_tab("favorite")
+    check("收藏页不显示输入行", not widget.todo_input.isVisible())
+    widget.set_list_tab("todo")
+    check("回到待办页输入行又出现", widget.todo_input.isVisible())
+
+    # ------------------------------------------------- 6. 手动刷新：拉取云端
+    # 小组件没有面板令牌，拉取只能委托 host（写 $DSH_HOME 的请求文件 + 看同步状态）。
+    import json as _json
+
+    request_file = FAKE_HOME / "dsh-personal-hub-sync.json"
+    check("request_sync 写推送请求", hub.request_sync(["收件箱.md"]) is True)
+    check("request_pull 与推送请求合并不互踩",
+          hub.request_pull() is True
+          and _json.loads(request_file.read_text(encoding="utf-8"))["paths"] == ["收件箱.md"]
+          and _json.loads(request_file.read_text(encoding="utf-8"))["pull"] is True,
+          request_file.read_text(encoding="utf-8"))
+    request_file.unlink()
+
+    state_file = FAKE_HOME / "dsh-hub-cache" / ".sync-state.json"
+    state_file.write_text('{"lastSyncAt": "2026-12-01T13:00:00.000Z"}', encoding="utf-8")
+    check("sync_state_stamp 读 host 的同步时间",
+          hub.sync_state_stamp() == "2026-12-01T13:00:00.000Z", hub.sync_state_stamp())
+
+    def wait_idle(target, timeout: float = 6.0) -> None:
+        deadline = time.time() + timeout
+        while target._busy and time.time() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+
+    real_pull, real_stamp = hub.request_pull, hub.sync_state_stamp
+    pull_timeout_default = dw.PULL_TIMEOUT_S
+    stamps = {"value": ""}
+    calls: list[str] = []
+
+    def fake_pull() -> bool:
+        calls.append("pull")
+        stamps["value"] = "2026-12-01T14:00:00.000Z"   # 模拟 host 同步完写了新状态
+        return True
+
+    manual = dw.DeskWidget(FakeCfg())
+    manual.show()
+    wait_idle(manual)
+    hub.request_pull, hub.sync_state_stamp = fake_pull, lambda: stamps["value"]
+    try:
+        manual.reload(force=True, pull=True)
+        wait_idle(manual)
+        check("手动刷新会请 host 拉取", calls == ["pull"], str(calls))
+        check("拉取完成后按新缓存铺界面",
+              bool(manual._data and manual._data.get("todo", {}).get("exists")),
+              str((manual._data or {}).get("todo", {}).get("file")))
+        check("拉取完成后不再显示「拉取云端…」", manual.count_label.text() == "",
+              repr(manual.count_label.text()))
+
+        # host 不回应（没跑 / WebDAV 没配）：等满超时就按本地缓存显示，不卡界面
+        def fake_pull_noop() -> bool:
+            calls.append("pull")
+            return True                      # 请求收下了，但状态永远不更新
+
+        dw.PULL_TIMEOUT_S = 0.3
+        stamps["value"] = ""
+        calls.clear()
+        hub.request_pull = fake_pull_noop
+        started = time.time()
+        manual.reload(force=True, pull=True)
+        wait_idle(manual)
+        elapsed = time.time() - started
+        check("host 不回应时等满超时才降级",
+              calls == ["pull"] and 0.3 <= elapsed < 4 and manual._data is not None,
+              f"{elapsed:.2f}s")
+        check("超时降级仍能读本地缓存",
+              bool(manual._data.get("todo", {}).get("exists")),
+              str((manual._data or {}).get("todo", {}).get("file")))
+    finally:
+        dw.PULL_TIMEOUT_S = pull_timeout_default
+        hub.request_pull, hub.sync_state_stamp = real_pull, real_stamp
+        manual.hide()
+
+    # ------------------------------------------------- 7. 两边同步：别处的改动
+    # 面板里勾选/新增、后台同步把云端拉下来，最终都是缓存文件变化；
+    # 小组件靠签名轮询发现（与面板的 3 秒轮询是同一套语义）。
+    # 前面几段为了模拟"别处改动"把 reload 换成了空实现；这里恢复真实刷新，
+    # 让界面跟上文件（顶部已经新增了一条），再模拟面板勾掉第一条。
+    widget.reload = lambda force=False: dw.DeskWidget.reload(widget, force)
+    widget._reload_lists = lambda todo=True, favorites=True: dw.DeskWidget._reload_lists(
+        widget, todo, favorites)
+    widget.reload(force=True)
+    wait_idle(widget)
+    app.processEvents()
+    sig_before = hub.list_signature(FakeCfg())
+    check("列表签名能读到待办文件", bool(sig_before) and sig_before[0] is not None, str(sig_before))
+
+    live_rows = [widget.todo_section.rows.itemAt(i).widget()
+                 for i in range(widget.todo_section.rows.count())]
+    live_tasks = [row for row in live_rows
+                  if row is not None and getattr(row, "task_index", -1) >= 0]
+    first_title = live_tasks[0].title.full_text()
+
+    raw = TODO_FILE.read_text(encoding="utf-8")
+    at = raw.index("- [ ] ")
+    # 模拟面板里勾掉第一条（面板走 HTTP 路由，落的是同一个文件）
+    TODO_FILE.write_text(raw[:at] + "- [x] " + raw[at + 6:], encoding="utf-8")
+
+    sig_after = hub.list_signature(FakeCfg())
+    check("文件变了签名就变", sig_after != sig_before, f"{sig_before} -> {sig_after}")
+
+    widget._check_list_changes()
+    deadline = time.time() + 5
+    while widget._lists_busy and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.02)
+    app.processEvents()
+    titles_now = [row.title.full_text()
+                  for row in (widget.todo_section.rows.itemAt(i).widget()
+                              for i in range(widget.todo_section.rows.count()))
+                  if row is not None and getattr(row, "task_index", -1) >= 0]
+    check("面板勾掉的那条在小组件里消失", first_title not in titles_now,
+          f"{first_title} / {titles_now}")
+
+    favorites_before = hub.list_signature(FakeCfg())[1]
+    (CACHE / "收藏" / "2026-12-01 2120 面板加的.md").write_text("# 面板加的\n", encoding="utf-8")
+    check("新收藏让签名变", hub.list_signature(FakeCfg())[1] != favorites_before)
+
+    # ---------------------------------------------------------------- 8. 位置记忆
+    widget.move(123, 45)
+    widget.save_position()
+    check("位置写进配置", widget.cfg.get("desk_widget_pos") == "123,45",
+          str(widget.cfg.get("desk_widget_pos")))
+    widget.cfg["desk_widget_pos"] = "-99999,-99999"
+    widget.show_widget()
+    check("越界坐标回落到屏幕内",
+          widget.x() > -99999 and widget.y() > -99999, f"{widget.x()},{widget.y()}")
+
+    # ------------------------------------------- 9. 贴边收起 / 图钉（2026-12-14）
+    # 轮询是"看真实光标"的：离屏平台下光标永远是同一处，会自己触发展开/收回，
+    # 把断言搅乱。这一段只验证几何与状态机，所以每步操作完先把轮询停掉。
+    avail = dw.screen_available_rect(widget.frameGeometry().center())
+    card_x = widget.card.x()
+
+    def _park_at_left_edge(w):
+        w.move(avail.left() - card_x, 160)
+
+    widget.set_edge_dock_enabled(True)
+    widget.set_dock_pinned(False)
+    widget.release_dock(persist=False)
+    widget._dock_watch.stop()
+
+    _park_at_left_edge(widget)
+    check("卡片轮廓贴住左沿时判定为可吸附", widget.dock_side_for() == "left",
+          widget.dock_side_for())
+    widget.move(avail.center().x(), avail.center().y())
+    check("卡片在屏幕中间不吸附", widget.dock_side_for() == "", widget.dock_side_for())
+
+    _park_at_left_edge(widget)
+    docked = widget.dock_to("left", animate=False)
+    widget._dock_watch.stop()
+    app.processEvents()
+    check("拖到边上松手就吸附并收起",
+          docked and widget.dock_side() == "left" and widget.is_dock_collapsed(),
+          f"{docked}/{widget.dock_side()}/{widget._dock_progress}")
+    card = widget.card_frame_rect()
+    check("收起后屏内只留一条细边",
+          card.right() - avail.left() + 1 == dw.DOCK_PEEK, f"{card.right()} vs {avail.left()}")
+    check("收起后露出贴边抓手", widget._dock_grip.isVisible(), "")
+    check("收起的那一边写进配置", widget.cfg.get("desk_widget_dock_side") == "left",
+          str(widget.cfg.get("desk_widget_dock_side")))
+    zone = widget._dock_hover_zone()
+    check("感应带贴着屏边、只向屏内放宽",
+          zone.left() >= avail.left() and zone.width() <= dw.DOCK_PEEK + dw.DOCK_HOVER_PAD,
+          f"{zone}")
+
+    widget.set_dock_expanded(True, animate=False)
+    widget._dock_watch.stop()
+    app.processEvents()
+    check("滑出后整卡可见且贴住屏边",
+          not widget.is_dock_collapsed() and widget.card_frame_rect().left() == avail.left(),
+          f"{widget.card_frame_rect().left()} vs {avail.left()}")
+
+    # 收起态下窗口有一大半在屏幕外：存位置要写"展开位"，不能把收起的负坐标落盘
+    # （窗口框本身可以比屏宽一点点：卡片外那圈是透明阴影留白，贴边时留在屏外是正常的）
+    widget.set_dock_expanded(False, animate=False)
+    widget._dock_watch.stop()
+    widget.save_position()
+    saved_pos = str(widget.cfg.get("desk_widget_pos") or "")
+    try:
+        saved_x = int(saved_pos.split(",")[0])
+    except Exception:
+        saved_x = -10 ** 9
+    check("贴边态保存的是展开位而不是收起位",
+          saved_x == widget._dock_card_left(1.0) - card_x, saved_pos)
+    check("贴边态保存的位置让卡片留在屏内",
+          saved_x + card_x >= avail.left() - dw.DOCK_TOUCH_PAD, saved_pos)
+
+    # 图钉：钉住 = 永不贴边收起
+    widget.set_dock_pinned(True)
+    widget._dock_watch.stop()
+    check("钉住后立刻退出吸附",
+          widget.dock_side() == "" and widget.cfg.get("desk_widget_dock_side") == "",
+          widget.dock_side())
+    check("图钉按钮显示为已固定", widget.pin_button.isChecked(), "")
+    _park_at_left_edge(widget)
+    check("钉住后贴到边上也不吸附", widget.dock_side_for() == "", widget.dock_side_for())
+    check("钉住时 dock_to 直接拒绝", widget.dock_to("left", animate=False) is False, "")
+
+    widget.set_dock_pinned(False)
+    widget._dock_watch.stop()
+    check("取消钉住先贴住展开（不在鼠标底下抽走）",
+          widget.dock_side() == "left" and widget._dock_target > 0.5,
+          f"{widget.dock_side()}/{widget._dock_target}")
+
+    # 一轮动画里"收着了/没收着"只能报一次（外面靠它关鲸鱼娘面板，
+    # 按动画实时进度判会连翻三次，面板就跟着开关开关）
+    reported: list[bool] = []
+    widget.dock_collapsed_changed.connect(reported.append)
+    widget.set_dock_expanded(False, animate=False)
+    app.processEvents()
+    check("收起只报一次形态变化", reported == [True], str(reported))
+    reported.clear()
+    widget.set_dock_expanded(True, animate=False)
+    widget._dock_watch.stop()
+    check("展开只报一次形态变化", reported == [False], str(reported))
+    widget.dock_collapsed_changed.disconnect(reported.append)
+
+    # 点一下空白（没拖动）不算"把卡片拖到边上"：展开态点一下不能被自己抽走
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    widget.set_dock_expanded(True, animate=False)
+    widget._dock_watch.stop()
+    before = (widget.dock_side(), round(widget._dock_progress, 3), widget.x())
+    probe = QPoint(150, widget.height() - 22)
+    global_probe = QPointF(widget.x() + probe.x(), widget.y() + probe.y())
+    widget.mousePressEvent(QMouseEvent(
+        QEvent.MouseButtonPress, QPointF(probe), global_probe,
+        Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    widget.mouseReleaseEvent(QMouseEvent(
+        QEvent.MouseButtonRelease, QPointF(probe), global_probe,
+        Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+    widget._dock_watch.stop()
+    check("点一下空白不会重新吸附/抽走卡片",
+          (widget.dock_side(), round(widget._dock_progress, 3), widget.x()) == before,
+          f"{before} -> {(widget.dock_side(), round(widget._dock_progress, 3), widget.x())}")
+
+    # 慢拖（每帧只走 1px、累计超过阈值）也算拖动：按单帧位移比会永远不达标
+    widget.move(avail.center().x(), avail.center().y())
+    start_global = QPointF(widget.x() + 60, widget.y() + 40)
+    widget.mousePressEvent(QMouseEvent(
+        QEvent.MouseButtonPress, QPointF(60, 40), start_global,
+        Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    grabbed = widget._drag_offset is not None
+    for step in range(1, 7):
+        widget.mouseMoveEvent(QMouseEvent(
+            QEvent.MouseMove, QPointF(60 + step, 40),
+            QPointF(start_global.x() + step, start_global.y()),
+            Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+    slow_dragged = widget._drag_moved
+    widget.mouseReleaseEvent(QMouseEvent(
+        QEvent.MouseButtonRelease, QPointF(66, 40),
+        QPointF(start_global.x() + 6, start_global.y()),
+        Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+    widget._dock_watch.stop()
+    check("慢拖 1px/帧、累计 6px 也算拖动", grabbed and slow_dragged,
+          f"grabbed={grabbed}/moved={slow_dragged}")
+
+    # 右沿：收起后留在屏内的是卡片**左**边那一条
+    widget.release_dock(persist=False)
+    widget._dock_watch.stop()
+    right_x = avail.right() - card_x - widget.card.width() + 1
+    widget.move(right_x, 160)
+    check("贴住右沿时判定为右", widget.dock_side_for() == "right", widget.dock_side_for())
+    widget.dock_to("right", animate=False)
+    widget._dock_watch.stop()
+    card_right = widget.card_frame_rect()
+    check("右边收起时留下的是卡片左边那条细边",
+          card_right.left() == avail.right() + 1 - dw.DOCK_PEEK, str(card_right.left()))
+
+    # 上沿：收起后留在屏内的是卡片**底**边那一条（用户 2026-12-14 追加要求）
+    widget.release_dock(persist=False)
+    widget._dock_watch.stop()
+    widget.move(avail.center().x(), avail.top() - card_x)
+    check("贴住上沿时判定为上", widget.dock_side_for() == "top", widget.dock_side_for())
+    widget.dock_to("top", animate=False)
+    widget._dock_watch.stop()
+    card_top = widget.card_frame_rect()
+    check("上边收起时留下的是卡片底部那条细边",
+          card_top.bottom() == avail.top() + dw.DOCK_PEEK - 1, str(card_top.bottom()))
+    zone_top = widget._dock_hover_zone()
+    check("上边的感应带只向屏内放宽",
+          zone_top.top() >= avail.top()
+          and zone_top.height() <= dw.DOCK_PEEK + dw.DOCK_HOVER_PAD,
+          str(zone_top))
+    widget.set_dock_expanded(True, animate=False)
+    widget._dock_watch.stop()
+    check("上边滑出后卡片顶边贴住屏顶",
+          widget.card_frame_rect().top() == avail.top(),
+          str(widget.card_frame_rect().top()))
+
+    # 拖到边上松手时，光标通常就压在贴边条上：不能收一半又被自己弹回来
+    # （2026-12-14 用户报的"磁吸靠边后不会收起来"）
+    class _FakeCursor:
+        at = QPoint(0, 0)
+
+        @classmethod
+        def pos(cls):
+            return QPoint(cls.at)
+
+    real_cursor = dw.QCursor
+    dw.QCursor = _FakeCursor
+    try:
+        widget.release_dock(persist=False)
+        widget._dock_watch.stop()
+        _park_at_left_edge(widget)
+        # 贴左边后收起条就在屏左沿、纵向以卡片中心为中心：光标先落在条上再吸附
+        center_y = widget.card_frame_rect().center().y()
+        _FakeCursor.at = QPoint(avail.left() + 2, center_y)
+        widget.dock_to("left", animate=False)
+        widget._dock_watch.stop()
+        check("收起时按光标位置记住「已经压在条上」", widget._dock_hover_latched is True,
+              f"latched={widget._dock_hover_latched} cursor={_FakeCursor.at} peek={widget._dock_peek_rect()}")
+        widget._on_dock_watch()
+        check("光标压在贴边条上不会把刚收起的卡片弹回来",
+              widget._dock_target < 0.5 and widget.is_dock_collapsed(),
+              f"target={widget._dock_target} progress={widget._dock_progress}")
+        _FakeCursor.at = QPoint(avail.left() + 400, center_y)
+        widget._on_dock_watch()
+        check("光标离开后 latch 复位", widget._dock_hover_latched is False, "")
+        _FakeCursor.at = QPoint(avail.left() + 2, center_y)
+        widget._on_dock_watch()
+        check("移开再移入才滑出整卡", widget._dock_target > 0.5, str(widget._dock_target))
+        widget._dock_watch.stop()
+    finally:
+        dw.QCursor = real_cursor
+
+    # 收起态按住那条细边往下拉（没拉出吸附范围）：松手要重新贴回并收起。
+    # 收起时窗口有一大半在屏外，不先摆成展开位的话拖动只是"在屏外挪一下"，
+    # 松手时判不出还贴着这条边，会当成拖离（2026-12-14 用户报的第二个问题）。
+    widget.release_dock(persist=False)
+    widget._dock_watch.stop()
+    _park_at_left_edge(widget)
+    widget.dock_to("left", animate=False)
+    widget._dock_watch.stop()
+    check("先确认处于收起态", widget.is_dock_collapsed(), f"progress={widget._dock_progress}")
+    peek = widget._dock_peek_rect()
+    press_global = QPointF(peek.center())
+    press_local = QPointF(press_global.x() - widget.x(), press_global.y() - widget.y())
+    widget.mousePressEvent(QMouseEvent(
+        QEvent.MouseButtonPress, press_local, press_global,
+        Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    check("按住细边立刻摆成展开位",
+          widget._dock_progress > 0.99, str(widget._dock_progress))
+    drag_to = press_global
+    for step in range(1, 7):
+        drag_to = QPointF(press_global.x(), press_global.y() + step * 10)   # 往下拉 60px
+        widget.mouseMoveEvent(QMouseEvent(
+            QEvent.MouseMove, press_local, drag_to,
+            Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+    widget.mouseReleaseEvent(QMouseEvent(
+        QEvent.MouseButtonRelease, press_local, drag_to,
+        Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+    widget._dock_watch.stop()
+    check("往下拉没出吸附范围：松手仍贴这条边",
+          widget.dock_side() == "left", widget.dock_side())
+    check("并且重新收起", widget._dock_target < 0.5, str(widget._dock_target))
+
+    # 贴边展开态拖一下（横向手抖十几像素，仍在"还算贴着这条边"的容差内）：
+    # 松手要重新贴回并收起，不能停在展开态（2026-12-14 用户报的"拖一下还是展开"）
+    widget.release_dock(persist=False)
+    widget._dock_watch.stop()
+    _park_at_left_edge(widget)
+    widget.dock_to("left", animate=False)
+    widget.set_dock_expanded(True, animate=False)
+    widget._dock_watch.stop()
+    grab_local = QPointF(150, 60)
+    grab_global = QPointF(widget.x() + 150, widget.y() + 60)
+    widget.mousePressEvent(QMouseEvent(
+        QEvent.MouseButtonPress, grab_local, grab_global,
+        Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    nudge = QPointF(grab_global.x() + 10, grab_global.y())
+    widget.mouseMoveEvent(QMouseEvent(
+        QEvent.MouseMove, grab_local, nudge, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+    widget.mouseReleaseEvent(QMouseEvent(
+        QEvent.MouseButtonRelease, grab_local, nudge, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+    widget._dock_watch.stop()
+    check("拖一下没出容差：仍贴原边并重新收起",
+          widget.dock_side() == "left" and widget._dock_target < 0.5,
+          f"{widget.dock_side()}/{widget._dock_target}")
+    check("贴边判定用了宽一档的容差",
+          widget.dock_side_for(pad=dw.DOCK_KEEP_PAD) == "left",
+          f"pad={dw.DOCK_KEEP_PAD}")
+
+    # 真拖出去（超过容差）：解除吸附，留在拖动后的位置，不许弹回边缘
+    widget.set_dock_expanded(True, animate=False)
+    widget._dock_watch.stop()
+    grab_global = QPointF(widget.x() + 150, widget.y() + 60)
+    widget.mousePressEvent(QMouseEvent(
+        QEvent.MouseButtonPress, grab_local, grab_global,
+        Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    far = QPointF(grab_global.x() + 120, grab_global.y())
+    widget.mouseMoveEvent(QMouseEvent(
+        QEvent.MouseMove, grab_local, far, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+    widget.mouseReleaseEvent(QMouseEvent(
+        QEvent.MouseButtonRelease, grab_local, far, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+    widget._dock_watch.stop()
+    left_of_card = widget.card_frame_rect().left()
+    check("拖出容差就解除吸附", widget.dock_side() == "", widget.dock_side())
+    check("解除吸附后留在拖到的位置（不弹回屏边）",
+          left_of_card >= avail.left() + dw.DOCK_KEEP_PAD,
+          f"card.left={left_of_card} avail.left={avail.left()}")
+
+    # 总开关
+    widget.set_edge_dock_enabled(False)
+    widget._dock_watch.stop()
+    check("关掉贴边收起就退出吸附", widget.dock_side() == "", widget.dock_side())
+    check("关掉后连「收在哪一边」也忘掉",
+          (widget.cfg.get("desk_widget_dock_side") or "") == "",
+          str(widget.cfg.get("desk_widget_dock_side")))
+    _park_at_left_edge(widget)
+    check("关掉贴边收起后边上也不吸", widget.dock_side_for() == "", widget.dock_side_for())
+    check("开关状态写进配置", widget.cfg.get("desk_widget_edge_dock") is False, "")
+    widget.set_edge_dock_enabled(True)
+    widget._dock_watch.stop()
+
+    # 豁免：在待办输入框打字 / 菜单开着 / 鲸鱼娘对话面板开着时不收回
+    widget.activateWindow()
+    widget.todo_input.setFocus()
+    app.processEvents()
+    focused = widget.todo_input.hasFocus()
+    check("输入框有焦点时不算该收回",
+          (not focused) or widget._dock_hold_active() is True, f"focus={focused}")
+    widget.todo_input.clearFocus()
+    app.processEvents()
+
+    widget._dock_hold += 1
+    check("右键菜单开着时不算该收回", widget._dock_hold_active() is True, "")
+    widget._dock_hold -= 1
+    widget.set_external_hold_provider(lambda: True)
+    check("外部（鲸鱼娘对话面板）开着时不算该收回", widget._dock_hold_active() is True, "")
+    widget.set_external_hold_provider(None)
+
+    # 启动恢复：上次收在右边，下次打开仍是收起态
+    cfg_back = FakeCfg()
+    cfg_back["desk_widget_pos"] = "120,140"
+    cfg_back["desk_widget_dock_side"] = "right"
+    restored = dw.DeskWidget(cfg_back)
+    restored.reload = lambda force=False: None
+    restored.show_widget()
+    restored._dock_watch.stop()
+    app.processEvents()
+    check("启动时恢复上次收起的边",
+          restored.dock_side() == "right" and restored.is_dock_collapsed(), restored.dock_side())
+    restored.hide()
+    # 钉住 / 贴边收起关掉时，启动不该再收起
+    cfg_back2 = FakeCfg()
+    cfg_back2["desk_widget_pos"] = "120,140"
+    cfg_back2["desk_widget_dock_side"] = "right"
+    cfg_back2["desk_widget_dock_pinned"] = True
+    restored2 = dw.DeskWidget(cfg_back2)
+    restored2.reload = lambda force=False: None
+    restored2.show_widget()
+    restored2._dock_watch.stop()
+    check("钉住时启动不以收起态出现", restored2.dock_side() == "", restored2.dock_side())
+    restored2.hide()
+
+    # ---------------------------------------------------------------- 5. 主题 / 空数据
+    styles.apply_theme("light")
+    widget.apply_theme()
+    check("换主题后没炸", True, "light")
+    check("换主题后标题颜色跟着换",
+          # 小组件走「羊皮纸」色板（褐墨字），不再是全局的冷调 TEXT
+          styles.paper()["TEXT"] in widget.date_label.styleSheet(),
+          widget.date_label.styleSheet())
+
+    empty = dw.DeskWidget(FakeCfg())
+    empty.reload = lambda force=False: None
+    empty.show()
+    empty._on_loaded({"todo": {"file": "x", "exists": True, "total": 3, "done": 3, "open": 0,
+                               "tasks": [{"text": "a", "done": True}], "backend": "webdav"},
+                      "events": {"events": [], "days": 7, "at": time.time()},
+                      "favorites": {"items": [], "total": 0, "exists": False},
+                      "errors": [], "at": time.time()})
+    app.processEvents()
+    check("全部完成时显示「全部完成」",
+          any(text_of(empty.todo_section.rows.itemAt(i).widget()) == "全部完成"
+              for i in range(empty.todo_section.rows.count())))
+
+    print(f"\n{len(PASS)} 通过 / {len(FAIL)} 失败")
+    if FAIL:
+        print("失败项：" + "、".join(FAIL))
+        return 1
+    shutil.rmtree(TMP, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
