@@ -229,11 +229,18 @@ async function waitFor(fn, timeoutMs = 5000) {
 }
 
 /** 直接调用插件的 HTTP 路由（面板保存设置这类操作只走这条链路）。 */
-async function callApi(body, token) {
+async function callApi(body, token, opts = {}) {
   assert.ok(routeHandler, '插件没有注册路由')
   const req = Readable.from([Buffer.from(JSON.stringify(body), 'utf8')])
-  req.method = 'POST'
-  req.headers = Object.assign({ 'sec-fetch-mode': 'cors' }, token ? { 'x-hub-token': token } : {})
+  req.method = opts.method || 'POST'
+  if (!opts.omitSocket) {
+    req.socket = { remoteAddress: 'remoteAddress' in opts ? opts.remoteAddress : '127.0.0.1' }
+  }
+  req.headers = Object.assign(
+    { host: '127.0.0.1:19387', 'sec-fetch-mode': 'cors' },
+    token ? { 'x-hub-token': token } : {},
+    opts.headers || {},
+  )
   let status = 200
   let payload = ''
   let finish = null
@@ -594,6 +601,45 @@ await check('副本被手工删掉后，旧记录不再出现在清单里', asyn
   const again = await vault.execute({ action: 'resolve-conflict', copy: item.copy, mode: 'remote' })
   assert.equal(again.ok, false, JSON.stringify(again))
   assert.match(String(again.error), /已经处理过/)
+})
+
+// ---------------------------------------------------------------- 路由安全边界
+
+await check('Hub 路由：拒绝非环回地址、缺失对端地址、非环回 Host 与跨源 Origin', async () => {
+  const noSocket = await callApi({ action: 'auth' }, null, { omitSocket: true })
+  assert.equal(noSocket.status, 403, JSON.stringify(noSocket))
+
+  const remoteLan = await callApi({ action: 'auth' }, null, { remoteAddress: '192.168.1.50' })
+  assert.equal(remoteLan.status, 403, JSON.stringify(remoteLan))
+
+  const nonLoopbackHost = await callApi({ action: 'auth' }, null, {
+    headers: { host: 'evil.example.com:19387', origin: 'http://evil.example.com:19387' },
+  })
+  assert.equal(nonLoopbackHost.status, 403, JSON.stringify(nonLoopbackHost))
+
+  const badOrigin = await callApi({ action: 'auth' }, null, {
+    headers: { host: '127.0.0.1:19387', origin: 'http://evil.example.com' },
+  })
+  assert.equal(badOrigin.status, 403, JSON.stringify(badOrigin))
+
+  const crossPortOrigin = await callApi({ action: 'auth' }, null, {
+    headers: { host: '127.0.0.1:19387', origin: 'http://127.0.0.1:9999' },
+  })
+  assert.equal(crossPortOrigin.status, 403, JSON.stringify(crossPortOrigin))
+
+  const ipv6Loopback = await callApi({ action: 'auth' }, null, {
+    remoteAddress: '::1',
+    headers: { host: '[::1]:19387', origin: 'http://[::1]:19387' },
+  })
+  assert.equal(ipv6Loopback.status, 200, JSON.stringify(ipv6Loopback))
+  assert.ok(ipv6Loopback.body?.token, JSON.stringify(ipv6Loopback))
+
+  const mappedIpv4 = await callApi({ action: 'auth' }, null, {
+    remoteAddress: '::ffff:127.0.0.1',
+    headers: { host: '127.0.0.1:19387', origin: 'http://127.0.0.1:19387' },
+  })
+  assert.equal(mappedIpv4.status, 200, JSON.stringify(mappedIpv4))
+  assert.ok(mappedIpv4.body?.token, JSON.stringify(mappedIpv4))
 })
 
 // ---------------------------------------------------------------- 签名接口

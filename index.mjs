@@ -219,7 +219,7 @@ export function apply(ctx, rawConfig) {
                   state.lastUpgradeAt
                     ? `最近升级：${state.lastUpgradeAt}（${String(state.lastUpgradeFrom ?? '').slice(0, 8)} → ${String(state.lastUpgradeTo ?? '').slice(0, 8)}）`
                     : '最近升级：无',
-                  `自动升级：${config.autoUpdate === false ? '关' : '开'}，间隔 ${label}`,
+                  `自动升级：${config.autoUpdate === true ? '开' : '关'}，间隔 ${label}`,
                 ].filter(Boolean)
                 return { kind: 'success', text: lines.join('\n') }
               }

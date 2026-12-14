@@ -100,6 +100,8 @@ include:dsh-select-tools   moduleName=dsh-select-tools   enabled=true   fiberPha
 日历密码 `$DSH_HOME/dsh-caldav-calendar.json`，WebDAV 密码 `$DSH_HOME/dsh-personal-hub-webdav.json`，
 都在面板 / 设置页里填。
 
+> **本地凭据安全提示**：`dsh-caldav-calendar.json`、`dsh-personal-hub-webdav.json` 以及划词工具的 `%LOCALAPPDATA%\SelectTools\config.json`（含模型 `api_key`）均以明文保存在本机目录中。Windows 下 Node 的 `mode: 0o600` 不会生效，访问边界依赖当前用户目录的 NTFS ACL，请**不要**将 `$DSH_HOME` 或 `%LOCALAPPDATA%\SelectTools` 纳入云盘同步目录，也不要打包分享这些目录。
+
 **`SELECT_TOOLS_DATA_DIR` 是两边锚定同一数据目录的关键**：插件按同样的候选顺序
 （`%LOCALAPPDATA%` → `%APPDATA%` → `~/.selecttools` → `%TEMP%`）算出目录后注入给 Python，
 Python 侧优先采用它 —— 否则插件写的命令与 Python 轮询的目录会不是同一个。
@@ -362,18 +364,18 @@ python tools\toolbar_copy_test.py     # 复制按钮与剪贴板恢复的竞态�
 
 ## 九、版本更新
 
-插件会自动跟踪本仓库的 **release 分支**：精确名 `release`，或以 `release/` 开头的分支
+插件会跟踪本仓库的 **release 分支**：精确名 `release`，或以 `release/` 开头的分支
 （如 `release/0.6`）。其它分支（`master`、`dev`、`feature/*`）一律无视，绝不自动切换。
 
-- 默认每 6 小时检查一次，首次检查在启动约 45 秒后。
-- 发现更新的 release 分支、工作区干净、且本地提交是远端提交的祖先（可快进）时自动升级：
-  先停掉 Python 进程 → 复查工作区 → `git fetch` → 快进到该分支 → 重新拉起 Python。
+- 默认每 6 小时检查一次（首次检查在启动约 45 秒后），**默认 `autoUpdate: false`（仅检测并写日志提示，不自动拉取覆盖）**。
+- 如需自动升级，可在 `cordis.patch.yml` 中显式设置 `autoUpdate: true`，或随时运行 `/select-tools update` 手动升级：
+  仅当工作区干净、且本地提交是远端提交的祖先（可快进）时执行：先停掉 Python 进程 → 复查工作区 → `git fetch` → 快进到该分支 → 重新拉起 Python。
 - 只在 `main` / `master` 或 `release*` 分支上升级；在 `dev`、`feature/*` 等分支上只记录日志，
   不自动切换分支。
 - 工作区有未提交改动、本地提交已分叉、或本地 `release` 分支含未推送提交时只写日志，不强行覆盖。
 - 升级中途失败会恢复 Python 进程，并写状态文件；没有 remote、不是 git 仓库、网络失败都只降级为日志。
 - 宿主侧 JS 代码更新后需要**重启 DSH** 才生效；Python 侧随升级自动重启。
-- 配置项（`cordis.patch.yml`）：`autoUpdate: false` 只提示不升级；
+- 配置项（`cordis.patch.yml`）：`autoUpdate: false`（默认，只提示不升级；设为 `true` 才开启后台自动快进升级）；
   `updateCheckIntervalMs` 改检查间隔（最小 1 分钟）。
 - 手动入口：`/select-tools update` 检查并尝试升级；`/select-tools update check` 只检查不升级；
   `/select-tools update status` 看上次结果。

@@ -241,7 +241,11 @@ async function callApi(body, token) {
   assert.ok(routeHandler, '插件没有注册路由')
   const req = Readable.from([Buffer.from(JSON.stringify(body), 'utf8')])
   req.method = 'POST'
-  req.headers = Object.assign({ 'sec-fetch-mode': 'cors' }, token ? { 'x-hub-token': token } : {})
+  req.socket = { remoteAddress: '127.0.0.1' }
+  req.headers = Object.assign(
+    { host: '127.0.0.1:19387', 'sec-fetch-mode': 'cors' },
+    token ? { 'x-hub-token': token } : {},
+  )
   let status = 200
   let payload = ''
   let finish = null

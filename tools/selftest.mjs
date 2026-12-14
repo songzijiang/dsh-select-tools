@@ -51,9 +51,11 @@ console.log('parseConfig')
 {
   const fallback = parseConfig(null)
   check('默认 enabled=true', fallback.enabled === true)
+  check('默认 autoUpdate=false', fallback.autoUpdate === false)
   check('默认 appDir 指向 app/', fallback.appDir.replace(/\\/g, '/').endsWith('/app'), fallback.appDir)
   const parsed = parseConfig({
     enabled: false,
+    autoUpdate: true,
     appDir: 'C:/tmp/app',
     pythonPath: 'C:/py/pythonw.exe',
     workspace: 'C:/ws',
@@ -64,6 +66,7 @@ console.log('parseConfig')
     junk: 42,
   })
   check('enabled 覆盖', parsed.enabled === false)
+  check('autoUpdate 覆盖', parsed.autoUpdate === true)
   check('appDir 覆盖', parsed.appDir === 'C:/tmp/app')
   check('pythonPath 覆盖', parsed.pythonPath === 'C:/py/pythonw.exe')
   check('restartDelayMs 覆盖', parsed.restartDelayMs === 1500)
