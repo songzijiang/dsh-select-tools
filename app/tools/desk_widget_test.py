@@ -500,17 +500,21 @@ def main() -> int:
         w.move(avail.left() - card_x, 160)
 
     def _run_dock_anim():
-        """跑完当前贴边过渡动画，返回每帧 (进度, 主窗透明度, 主窗可见, 细条透明度, 细条可见, 卡片几何)。"""
+        """跑完当前贴边过渡动画，返回每帧的状态快照。"""
         from PySide6.QtCore import QAbstractAnimation
 
         frames = []
         deadline = time.time() + 2.0
         while time.time() < deadline:
             app.processEvents()
-            frames.append((float(widget._dock_progress), float(widget.windowOpacity()),
-                           widget.isVisible(), float(widget._dock_strip.windowOpacity()),
-                           widget._dock_strip.isVisible(),
-                           tuple(widget.card_frame_rect().getRect())))
+            frames.append({
+                "p": float(widget._dock_progress),
+                "main": widget.isVisible(),
+                "strip": widget._dock_strip.isVisible(),
+                "slide": widget._dock_slide.isVisible(),
+                "slide_rect": tuple(widget._dock_slide.geometry().getRect()),
+                "card": tuple(widget.card_frame_rect().getRect()),
+            })
             if widget._dock_anim.state() != QAbstractAnimation.State.Running:
                 break
             time.sleep(0.01)
@@ -538,7 +542,8 @@ def main() -> int:
     card = widget.card_frame_rect()
     check("收起后屏内只留一条细边",
           card.right() - avail.left() + 1 == dw.DOCK_PEEK, f"{card.right()} vs {avail.left()}")
-    check("收起后露出贴边抓手", widget._dock_grip.isVisible(), "")
+    check("左右贴边收起不画额外抓手条（留下的是小组件自己的侧边）",
+          not widget._dock_grip.isVisible(), str(widget._dock_grip.isVisible()))
     check("收起的那一边写进配置", widget.cfg.get("desk_widget_dock_side") == "left",
           str(widget.cfg.get("desk_widget_dock_side")))
     zone = widget._dock_hover_zone()
@@ -553,16 +558,17 @@ def main() -> int:
           not widget.is_dock_collapsed() and widget.card_frame_rect().left() == avail.left(),
           f"{widget.card_frame_rect().left()} vs {avail.left()}")
 
-    # 单屏（非防穿屏）收起：原来那条"滑出屏幕"的动画必须还在，别被防穿屏淡出改坏
+    # 单屏（非防穿屏）收起：原来那条"滑出屏幕"的动画必须还在，别被防穿屏滑动改坏
     widget.set_dock_expanded(False)
     widget._dock_watch.stop()
     slide_frames = _run_dock_anim()
     check("单屏贴边收起走过中间帧（滑出动画没退化成瞬间消失）",
-          any(0.05 < f[0] < 0.95 for f in slide_frames), str(slide_frames[:6]))
+          any(0.05 < f["p"] < 0.95 for f in slide_frames),
+          str([round(f["p"], 3) for f in slide_frames[:6]]))
     check("单屏贴边收起结束后仍是原来的滑出收起态",
           widget.is_dock_collapsed() and abs(widget._dock_progress) < 0.01
-          and abs(widget.windowOpacity() - 1.0) < 0.01,
-          f"progress={widget._dock_progress} opacity={widget.windowOpacity()}")
+          and (not widget._dock_slide.isVisible()),
+          f"progress={widget._dock_progress} slide={widget._dock_slide.isVisible()}")
 
     # 收起态下窗口有一大半在屏幕外：存位置要写"展开位"，不能把收起的负坐标落盘
     # （窗口框本身可以比屏宽一点点：卡片外那圈是透明阴影留白，贴边时留在屏外是正常的）
@@ -853,46 +859,66 @@ def main() -> int:
               and widget.card_frame_rect().top() == lower_avail.top(),
               f"main={widget.isVisible()} strip={widget._dock_strip.isVisible()} top={widget.card_frame_rect().top()}")
 
-        # 2026-12-14 用户反馈：防穿屏那条路以前在 set_dock_expanded 里直接跳到终点，
-        # 主窗瞬间 hide、细条瞬间出现，"缩起来直接生硬消失"。现在走原地淡出/淡入过渡。
+        # 2026-12-14 用户要求：防穿屏模式也要「滑进滑出」，不是淡入淡出。
+        # 主窗不能真的推出屏（会露进上屏），用屏内快照层平移、窗口矩形永不越出下屏。
         widget.set_dock_expanded(False)
         widget._dock_watch.stop()
         collapse_frames = _run_dock_anim()
-        check("防穿屏收起有过渡（进度经过中间帧）",
-              any(0.05 < f[0] < 0.95 for f in collapse_frames),
-              str([(round(f[0], 3), round(f[1], 3)) for f in collapse_frames[:10]]))
-        check("防穿屏收起：主窗随进度淡出（不是瞬间消失）",
-              any(0.05 < f[1] < 0.95 for f in collapse_frames if f[2]),
-              str([(round(f[0], 3), round(f[1], 3), f[2]) for f in collapse_frames[:10]]))
-        check("防穿屏收起：细条同步淡入，且过渡全程不侵入上屏",
-              any(f[4] and 0.05 < f[3] < 0.95 for f in collapse_frames)
-              and all(_QRect(*f[5]).top() >= lower_avail.top()
-                      and not _QRect(*f[5]).intersects(upper_geo) for f in collapse_frames),
-              str([(round(f[0], 3), round(f[3], 3), f[4]) for f in collapse_frames[:10]]))
-        check("防穿屏收起结束：主窗隐藏、细条不透明、主窗不透明度已复位",
+        c_mid = [f for f in collapse_frames if 0.05 < f["p"] < 0.95]
+        check("防穿屏收起有过渡（进度经过中间帧）", bool(c_mid),
+              str([round(f["p"], 3) for f in collapse_frames[:10]]))
+        check("防穿屏收起：中间帧由屏内快照层接管（主窗、细条都隐藏）",
+              any(f["slide"] and (not f["main"]) and (not f["strip"]) for f in c_mid),
+              str([(round(f["p"], 3), f["slide"], f["main"], f["strip"]) for f in c_mid[:6]]))
+        c_heights = [f["slide_rect"][3] for f in c_mid if f["slide"]]
+        check("防穿屏收起：快照层高度从整卡逐帧缩到屏边（向上滑出）",
+              bool(c_heights) and max(c_heights) < widget.height() and min(c_heights) > 0,
+              f"full={widget.height()} heights={c_heights[:10]}")
+        check("防穿屏收起：滑动层始终完整落在下屏、不与上屏相交",
+              all(lower_avail.contains(_QRect(*f["slide_rect"]))
+                  and not _QRect(*f["slide_rect"]).intersects(upper_geo)
+                  for f in collapse_frames if f["slide"]),
+              str([f["slide_rect"] for f in collapse_frames if f["slide"]][:3]))
+        check("防穿屏收起结束：主窗隐藏、细条可见、滑动层已消失",
               (not widget.isVisible()) and widget._dock_strip.isVisible()
-              and abs(widget._dock_strip.windowOpacity() - 1.0) < 0.01
-              and abs(widget.windowOpacity() - 1.0) < 0.01,
+              and (not widget._dock_slide.isVisible()),
               f"main={widget.isVisible()} strip={widget._dock_strip.isVisible()} "
-              f"op={widget.windowOpacity()}/{widget._dock_strip.windowOpacity()}")
+              f"slide={widget._dock_slide.isVisible()}")
+        strip_style = widget._dock_strip._snapshot
+        strip_now = widget._dock_strip.geometry()
+        check("防穿屏收起条用小组件底部的真实画面当样式（不再是纸色 + 棕色短线）",
+              strip_style is not None and not strip_style.isNull()
+              and strip_now.width() == widget.card.width()
+              and strip_now.height() == dw.DOCK_PEEK
+              and strip_now.top() == lower_avail.top(),
+              f"strip={strip_now} card_w={widget.card.width()} "
+              f"snap={strip_style.width() if strip_style else None}x{strip_style.height() if strip_style else None}")
 
         widget.set_dock_expanded(True)
         widget._dock_watch.stop()
         expand_frames = _run_dock_anim()
-        check("防穿屏展开有过渡（进度经过中间帧，不瞬间弹出整卡）",
-              any(0.05 < f[0] < 0.95 for f in expand_frames),
-              str([(round(f[0], 3), round(f[1], 3)) for f in expand_frames[:10]]))
-        check("防穿屏展开：主窗从半透明渐显、细条同步淡出",
-              any(f[2] and 0.05 < f[1] < 0.95 for f in expand_frames)
-              and any(f[4] and 0.05 < f[3] < 0.95 for f in expand_frames),
-              str([(round(f[0], 3), round(f[1], 3), f[2], round(f[3], 3), f[4])
-                   for f in expand_frames[:10]]))
-        check("防穿屏展开结束：主窗完整可见、细条隐藏",
-              widget.isVisible() and abs(widget.windowOpacity() - 1.0) < 0.01
-              and (not widget._dock_strip.isVisible())
+        e_mid = [f for f in expand_frames if 0.05 < f["p"] < 0.95]
+        check("防穿屏展开有过渡（进度经过中间帧，不瞬间弹出整卡）", bool(e_mid),
+              str([round(f["p"], 3) for f in expand_frames[:10]]))
+        check("防穿屏展开：中间帧由屏内快照层接管（主窗、细条都隐藏）",
+              any(f["slide"] and (not f["main"]) and (not f["strip"]) for f in e_mid),
+              str([(round(f["p"], 3), f["slide"], f["main"], f["strip"]) for f in e_mid[:6]]))
+        e_heights = [f["slide_rect"][3] for f in e_mid if f["slide"]]
+        check("防穿屏展开：快照层高度逐帧长回整卡（从屏沿滑入）",
+              bool(e_heights) and max(e_heights) > min(e_heights)
+              and max(e_heights) < widget.height(),
+              f"heights={e_heights[:10]}")
+        check("防穿屏展开：滑动层始终完整落在下屏、不与上屏相交",
+              all(lower_avail.contains(_QRect(*f["slide_rect"]))
+                  and not _QRect(*f["slide_rect"]).intersects(upper_geo)
+                  for f in expand_frames if f["slide"]),
+              str([f["slide_rect"] for f in expand_frames if f["slide"]][:3]))
+        check("防穿屏展开结束：主窗完整可见、细条和滑动层隐藏",
+              widget.isVisible() and (not widget._dock_strip.isVisible())
+              and (not widget._dock_slide.isVisible())
               and widget.card_frame_rect().top() == lower_avail.top(),
-              f"main={widget.isVisible()} op={widget.windowOpacity()} "
-              f"strip={widget._dock_strip.isVisible()} top={widget.card_frame_rect().top()}")
+              f"main={widget.isVisible()} strip={widget._dock_strip.isVisible()} "
+              f"slide={widget._dock_slide.isVisible()} top={widget.card_frame_rect().top()}")
         widget.release_dock(persist=False)
         widget._dock_watch.stop()
     finally:

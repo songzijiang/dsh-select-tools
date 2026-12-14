@@ -495,6 +495,11 @@ class _DockStripWindow(QWidget):
         self._side = ""
         self._on_press = on_press
         self._on_context_menu = on_context_menu
+        #: 收起条的真实画面（防穿屏模式截取小组件朝向屏沿那一侧的整条底边）；None 才用旧画法
+        self._snapshot = None
+        # 显示底部快照时圆角外是透明的：必须让窗口逐像素透明，否则圆角会被
+        # 窗口底色填成两块灰角（2026-12-14 用户截图：收起条两端圆角发灰）。
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setCursor(Qt.OpenHandCursor)
         self.hide()
@@ -506,18 +511,24 @@ class _DockStripWindow(QWidget):
             self.show()
             self.raise_()
 
-    def show_at(self, side: str, rect: QRect, opacity: float = 1.0) -> None:
+    def show_at(self, side: str, rect: QRect, snapshot=None) -> None:
         self._side = str(side or "")
+        self._snapshot = snapshot
         self.setGeometry(rect)
-        # 防穿屏模式下整卡在主窗里淡出、细条在这里淡入（反之亦然）。
-        # 透明度必须在 show() 之前设好，否则会先以不透明闪一帧。
-        self.setWindowOpacity(max(0.0, min(1.0, float(opacity))))
         if not self.isVisible():
             self.show()
         self.raise_()
         self.update()
 
     def paintEvent(self, event):  # noqa: N802
+        if self._snapshot is not None and not self._snapshot.isNull():
+            # 收起后直接保留小组件底部那条真实画面（圆角、纸纹、描边原样），
+            # 不再另画一套「纸色 + 棕色短线」的临时样式。
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.drawPixmap(self.rect(), self._snapshot)
+            painter.end()
+            return
         side = self._side
         if side not in DOCK_SIDES:
             return
@@ -562,6 +573,53 @@ class _DockStripWindow(QWidget):
             event.accept()
             return
         super().contextMenuEvent(event)
+
+
+class _DockSlideOverlay(QWidget):
+    """多屏防穿屏模式下整卡滑出/滑入屏沿的屏内快照层。
+
+    不能直接把主窗推出屏幕——上下拼屏时主窗会露进相邻屏。这里把主窗的一张快照
+    放进一个只在当前屏内的裁剪窗口，逐帧平移快照：观感与单屏那条沿边滑出/滑入
+    一致，又保证画面 0 像素越界。它只存在 180ms 过渡期间，不吃鼠标事件。
+    """
+
+    def __init__(self):
+        flags = (Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint
+                 | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint)
+        super().__init__(None, flags)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._pixmap = None
+        self._offset = QPoint(0, 0)
+        self.hide()
+
+    def set_pixmap(self, pixmap) -> None:
+        self._pixmap = pixmap
+
+    def show_frame(self, rect: QRect, snapshot: QRect) -> None:
+        """rect = 当前屏内可见的窗口矩形；snapshot = 快照（整窗）在屏幕上的矩形。"""
+        self._offset = snapshot.topLeft() - rect.topLeft()
+        self.setGeometry(rect)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self.update()
+
+    def clear(self) -> None:
+        self._pixmap = None
+        self._offset = QPoint(0, 0)
+        if self.isVisible():
+            self.hide()
+
+    def paintEvent(self, event):  # noqa: N802
+        if self._pixmap is None or self._pixmap.isNull():
+            return
+        painter = QPainter(self)
+        # 整张快照画在「快照原点 - 裁剪窗口原点」处；超出本窗口的部分由 Qt 裁掉。
+        # 本窗口始终是 _dock_avail 内的矩形，所以快照不可能画到隔壁屏上。
+        painter.drawPixmap(QPointF(self._offset.x(), self._offset.y()), self._pixmap)
+        painter.end()
 
 
 class _PinButton(IconButton):
@@ -2044,6 +2102,9 @@ class DeskWidget(FloatingWindow):
             on_press=self._on_dock_strip_press,
             on_context_menu=self.context_menu_requested.emit,
         )
+        #: 防穿屏收起/展开的屏内滑动快照层（只在过渡期间显示，见 _apply_in_screen_dock_slide）
+        self._dock_slide = _DockSlideOverlay()
+        self._dock_slide_pix = None
         #: 图钉：钉住 = 永不贴边收起。与「总在最前」(`desk_widget_pinned`) 是两件事
         self._dock_pinned = bool(self.cfg.get("desk_widget_dock_pinned", False))
         #: 外部"现在别收回"的判定回调（鲸鱼娘对话面板开着时由 app 注入）
@@ -2397,7 +2458,7 @@ class DeskWidget(FloatingWindow):
             self._dock_watch.start()
             # 对齐到目标形态：动画半途隐藏过的话，别让它以半截进度显示出来。
             # 但展开动画第一帧 show() 进来时动画正在跑，不能把进度直接跳到 target，
-            # 否则防穿屏模式的淡入会立刻结束、变成生硬弹出。
+            # 否则防穿屏模式的滑动会立刻结束、变成生硬弹出。
             if self._dock_anim.state() != QAbstractAnimation.State.Running:
                 self._dock_progress = self._dock_target
                 self._apply_dock_frame()
@@ -2424,8 +2485,8 @@ class DeskWidget(FloatingWindow):
         self._dock_hide_timer.stop()
         self._dock_anim.stop()
         self._dock_strip.hide()
-        self._dock_strip.setWindowOpacity(1.0)
-        self.setWindowOpacity(1.0)
+        self._dock_slide.clear()
+        self._dock_slide_pix = None
         if self._dock_side:
             # 动画半途隐藏：对齐到目标形态，下次显示不会卡在半截
             self._dock_progress = self._dock_target
@@ -2554,12 +2615,15 @@ class DeskWidget(FloatingWindow):
 
     def is_active(self) -> bool:
         """小组件当前处于显示态（含多屏防穿屏收起成屏内细条的状态）。"""
-        return bool(self.isVisible() or self._dock_strip.isVisible())
+        return bool(self.isVisible() or self._dock_strip.isVisible()
+                    or self._dock_slide.isVisible())
 
     def raise_front(self) -> None:
         """把当前可见的小组件形态（整卡或屏内细条）提到前景。"""
         if self._dock_strip.isVisible():
             self._dock_strip.raise_()
+        elif self._dock_slide.isVisible():
+            self._dock_slide.raise_()
         elif self.isVisible():
             self.raise_()
 
@@ -2670,16 +2734,40 @@ class DeskWidget(FloatingWindow):
         return False
 
     def _dock_strip_rect(self) -> QRect:
-        """多屏防穿屏细条的精确屏内矩形（避开卡片圆角，100% 落在 ``_dock_avail`` 内）。"""
-        peek = self._dock_peek_rect()
-        if peek.isNull():
-            return QRect()
-        radius = int(getattr(self.card, "RADIUS", 14))
+        """防穿屏收起条的屏内矩形：整条真实底边（含圆角），100% 落在 ``_dock_avail`` 内。
+
+        尺寸不再缩进半径——条上显示的是从小组件底部直接截下来的真实画面，
+        圆角本来就属于小组件底边的一部分，保留才和卡片长得一样。
+        """
+        return self._dock_peek_rect()
+
+    def _dock_face_pixmap(self):
+        """截取小组件朝向屏沿那一侧的真实底边，给防穿屏收起条当样式。
+
+        top 贴顶：取卡片底部 DOCK_PEEK 像素那一条（圆角、纸纹、底边原样）；
+        left / right：取卡片最外侧同样宽的一条，和单屏滑出留下的边一致。
+        """
+        card = self.card.geometry()
         if self._dock_side == "top":
-            w = max(48, peek.width() - radius * 2)
-            return QRect(peek.x() + radius, peek.y(), w, DOCK_PEEK)
-        h = max(48, peek.height() - radius * 2)
-        return QRect(peek.x(), peek.y() + radius, DOCK_PEEK, h)
+            band = QRect(card.x(), card.y() + card.height() - DOCK_PEEK,
+                         card.width(), DOCK_PEEK)
+        elif self._dock_side == "left":
+            band = QRect(card.x() + card.width() - DOCK_PEEK, card.y(),
+                         DOCK_PEEK, card.height())
+        else:
+            band = QRect(card.x(), card.y(), DOCK_PEEK, card.height())
+        # 圆角外那几像素本来是卡片的半透明黑投影：单独当一条「底边」贴在别人的
+        # 窗口上时会变成两块灰角。截样式时临时关掉投影，只取纸面本身（圆角透明），
+        # 取完立刻恢复。
+        shadow = getattr(self, "_shadow", None)
+        shadow_was = shadow.isEnabled() if shadow is not None else False
+        if shadow is not None:
+            shadow.setEnabled(False)
+        try:
+            return self.grab(band)
+        finally:
+            if shadow is not None:
+                shadow.setEnabled(shadow_was)
 
     def _apply_dock_frame(self) -> None:
         """按当前进度把窗口摆到贴边位置上（贴的那条边不动，另一轴以锚点居中）。"""
@@ -2689,7 +2777,7 @@ class DeskWidget(FloatingWindow):
         self._dock_in_screen = self._dock_invades_other_screen(self._dock_side, self._dock_avail)
         if self._dock_in_screen:
             # 防穿屏模式：主窗永远留在当前屏内展开位（绝不越入相邻显示屏）。
-            # 不做位移，改用整卡淡出 + 屏内细条淡入的交叉过渡（见 _apply_in_screen_dock_fade）。
+            # 过渡用屏内快照层平移实现「滑进滑出」（见 _apply_in_screen_dock_slide）。
             exp_left = self._dock_card_left(1.0)
             exp_top = self._dock_card_top(1.0)
             self._dock_moving = True
@@ -2698,13 +2786,12 @@ class DeskWidget(FloatingWindow):
             finally:
                 self._dock_moving = False
             self._dock_grip.hide()
-            self._apply_in_screen_dock_fade(self._dock_progress)
+            self._apply_in_screen_dock_slide(self._dock_progress)
             return
 
         self._dock_strip.hide()
-        self._dock_strip.setWindowOpacity(1.0)
-        if self.windowOpacity() != 1.0:
-            self.setWindowOpacity(1.0)
+        self._dock_slide.clear()
+        self._dock_slide_pix = None
         left = self._dock_card_left(self._dock_progress)
         top = self._dock_card_top(self._dock_progress)
         self._dock_moving = True
@@ -2714,55 +2801,94 @@ class DeskWidget(FloatingWindow):
             self._dock_moving = False
         self._position_dock_grip()
 
-    def _apply_in_screen_dock_fade(self, progress: float) -> None:
-        """防穿屏模式的收起/展开过渡：主窗原地淡出，屏内细条同时淡入（反向同理）。
+    def _apply_in_screen_dock_slide(self, progress: float) -> None:
+        """防重入外壳。
 
-        上下（左右）拼屏时整卡推不出屏幕——会露进隔壁屏。主窗因此只在展开位原地
-        改透明度，屏内 6px 细条在另一头交叉淡入；全程不移动窗口、不越界。
-        progress=1 是完整卡片，progress=0 是只剩细条。
+        grab()/show() 会同步处理挂起的布局请求，期间 resizeEvent → _reanchor_dock
+        → _apply_dock_frame → 又回到这里；不限重入会把栈打爆（实测 0xC00000FD /
+        0xC0000005，进程直接消失）。真正的尺寸落定见 impl 里 grab 前的 layout().activate()。
+        """
+        if getattr(self, "_dock_slide_reentered", False):
+            logger.debug("防穿屏滑动重入已拦截 progress=%.3f", float(progress))
+            return
+        self._dock_slide_reentered = True
+        try:
+            self._apply_in_screen_dock_slide_impl(progress)
+        finally:
+            self._dock_slide_reentered = False
+
+    def _apply_in_screen_dock_slide_impl(self, progress: float) -> None:
+        """防穿屏模式下整卡沿屏沿滑出 / 滑入（屏内快照层，全程不越界）。
+
+        progress=1 是整卡贴在屏边，0 是只剩 DOCK_PEEK 细条。中间帧不移动真正的主窗
+        （它在外侧有屏时一移动就会露进相邻屏），而是在当前屏内放一张主窗快照，
+        按单屏滑出相同的位移逐帧裁切：整卡从屏沿滑出去 / 滑回来。
         """
         progress = max(0.0, min(1.0, float(progress)))
+        if progress >= 0.999:
+            self._dock_slide.clear()
+            self._dock_slide_pix = None
+            self._dock_strip.hide()
+            if not self.isVisible() and self._shown_once:
+                super().show()
+                self.raise_()
+            return
         if progress <= 0.001:
+            self._dock_slide.clear()
+            self._dock_slide_pix = None
             if self.isVisible():
                 self._dock_strip_hiding = True
                 try:
                     super().hide()
                 finally:
                     self._dock_strip_hiding = False
-            # 隐藏后把不透明度复位：下次普通 show() 不该以半透明/全透明露面
-            self.setWindowOpacity(1.0)
-        else:
-            if not self.isVisible() and self._shown_once:
-                super().show()
-                self.raise_()
-            self.setWindowOpacity(progress)
-        if progress >= 0.999:
             self._dock_strip.hide()
-            self._dock_strip.setWindowOpacity(1.0)
+            strip_rect = self._dock_strip_rect()
+            if not strip_rect.isNull():
+                self._dock_strip.show_at(self._dock_side, strip_rect,
+                                         snapshot=self._dock_face_pixmap())
             return
-        strip_rect = self._dock_strip_rect()
-        if not strip_rect.isNull():
-            self._dock_strip.show_at(self._dock_side, strip_rect, opacity=1.0 - progress)
+        # 0 < progress < 1：屏内快照滑动
+        if self._dock_slide_pix is None:
+            # 先把挂起的布局/尺寸请求落定，再去抓快照：否则 grab() 内部触发 resizeEvent
+            # → _reanchor_dock → _apply_dock_frame → 重入滑动，且快照尺寸会和窗口对不上。
+            lay = self.layout()
+            if lay is not None:
+                lay.activate()
+            # 收起开始：主窗还是可见的整卡；展开开始：主窗隐藏，grab() 仍能离屏渲染
+            # 出带透明背景的整卡（实测隐藏态下透明角 alpha=0、中心 alpha=255）。
+            self._dock_slide_pix = self.grab()
+            self._dock_slide.set_pixmap(self._dock_slide_pix)
+        if self._dock_strip.isVisible():
+            self._dock_strip.hide()
+        if self.isVisible():
+            # 换成快照层显示。走「防穿屏隐藏」分支：不停止光标轮询、数据刷新与当前动画。
+            self._dock_strip_hiding = True
+            try:
+                super().hide()
+            finally:
+                self._dock_strip_hiding = False
+        card = self.card.geometry()
+        card_w, card_h = card.width(), card.height()
+        exp = self.expanded_geometry()
+        if self._dock_side == "top":
+            dx, dy = 0, -int(round((card_h - DOCK_PEEK) * (1.0 - progress)))
+        elif self._dock_side == "left":
+            dx, dy = -int(round((card_w - DOCK_PEEK) * (1.0 - progress))), 0
+        else:
+            dx, dy = int(round((card_w - DOCK_PEEK) * (1.0 - progress))), 0
+        snapshot = QRect(exp.x() + dx, exp.y() + dy, self.width(), self.height())
+        visible = snapshot.intersected(self._dock_avail)
+        if visible.isEmpty():
+            self._dock_slide.hide()
+            return
+        self._dock_slide.show_frame(visible, snapshot)
 
     def _position_dock_grip(self) -> None:
-        # 只有快收完了才盖住卡片边缘：动画前半程还露着大半张卡，提前盖上很怪
-        if self._dock_side not in DOCK_SIDES or self._dock_progress > 0.35:
-            self._dock_grip.hide()
-            return
-        # 两端各缩进一个卡片圆角：卡片的圆角在屏边是透明的，纸边铺进去会露出直角
-        radius = int(getattr(self.card, "RADIUS", 14))
-        if self._dock_side == "top":
-            # 上边收起：留在屏内的是卡片**底**部，抓手横着摆、左右避开圆角
-            width = max(0, self.card.width() - radius * 2)
-            self._dock_grip.setGeometry(radius, self.card.height() - DOCK_PEEK,
-                                        width, DOCK_PEEK)
-        else:
-            height = max(0, self.card.height() - radius * 2)
-            x = self.card.width() - DOCK_PEEK if self._dock_side == "left" else 0
-            self._dock_grip.setGeometry(x, radius, DOCK_PEEK, height)
-        self._dock_grip.set_side(self._dock_side)
-        self._dock_grip.show()
-        self._dock_grip.raise_()
+        # 贴边收起后不再盖「纸色 + 棕色短线」的抓手：滑出去留在屏沿的就是小组件
+        # 自己的边缘，圆角、纸纹、描边原样（top 是卡片底部，left / right 是卡片侧边）。
+        # 防穿屏模式同样用 _dock_face_pixmap() 截同一段真实边缘，两条路径长得一样。
+        self._dock_grip.hide()
 
     def _dock_peek_rect(self) -> QRect:
         """收起态留在屏内的那条细边（屏幕坐标）。"""

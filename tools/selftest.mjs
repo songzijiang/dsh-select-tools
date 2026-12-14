@@ -30,7 +30,6 @@ import {
   trackStreamFrame,
 } from '../lib/dsh-activity.js'
 import { createSupervisor, isProcessAlive, WATCHDOG_MS } from '../lib/supervisor.js'
-import { createUpdater } from '../lib/updater.js'
 
 let passed = 0
 let failed = 0
@@ -52,13 +51,9 @@ console.log('parseConfig')
 {
   const fallback = parseConfig(null)
   check('默认 enabled=true', fallback.enabled === true)
-  check('默认 autoUpdate=true', fallback.autoUpdate === true)
-  check('默认 updateFirstDelayMs=45000', fallback.updateFirstDelayMs === 45000)
-  check('updateFirstDelayMs 下限生效（>=1000）', parseConfig({ updateFirstDelayMs: 5 }).updateFirstDelayMs === 45000)
   check('默认 appDir 指向 app/', fallback.appDir.replace(/\\/g, '/').endsWith('/app'), fallback.appDir)
   const parsed = parseConfig({
     enabled: false,
-    autoUpdate: true,
     appDir: 'C:/tmp/app',
     pythonPath: 'C:/py/pythonw.exe',
     workspace: 'C:/ws',
@@ -69,7 +64,6 @@ console.log('parseConfig')
     junk: 42,
   })
   check('enabled 覆盖', parsed.enabled === false)
-  check('autoUpdate 覆盖', parsed.autoUpdate === true)
   check('appDir 覆盖', parsed.appDir === 'C:/tmp/app')
   check('pythonPath 覆盖', parsed.pythonPath === 'C:/py/pythonw.exe')
   check('restartDelayMs 覆盖', parsed.restartDelayMs === 1500)
@@ -708,22 +702,6 @@ console.log('index.apply（插件半边接线）')
   }
   check('hub 路由与刷新路由在同一个命名空间',
     routes.every((path) => String(path).startsWith('/api/select-tools/')), routes.join(','))
-}
-
-// ------------------------------------------------- updater 自动更新开关持久化
-console.log('updater 自动更新开关')
-{
-  const stateFile = join(tmp, 'update-state.json')
-  const u1 = createUpdater({ log: quietLog, config: { autoUpdate: false }, stateFile })
-  check('未写状态文件时默认关闭自动更新', u1.isAutoUpdateEnabled() === false)
-  check('默认 describe 返回 arg=off', u1.describe().arg === 'off')
-  const on = u1.setAutoUpdate(true)
-  check('setAutoUpdate(true) 返回 enabled=true 与 arg=on', on.enabled === true && on.arg === 'on')
-  // 模拟重启 DSH：新实例默认配置仍是 autoUpdate=false，但应优先读取状态文件里的开关值
-  const u2 = createUpdater({ log: quietLog, config: { autoUpdate: false }, stateFile })
-  check('重启后仍保留设置页保存的 autoUpdate=true', u2.isAutoUpdateEnabled() === true)
-  const off = u2.setAutoUpdate(false)
-  check('setAutoUpdate(false) 写回关闭状态', off.enabled === false && u2.isAutoUpdateEnabled() === false)
 }
 
 rmSync(tmp, { recursive: true, force: true })

@@ -23,7 +23,6 @@ import { createSupervisor, isProcessAlive } from './lib/supervisor.js'
 import { deliverHandoff } from './lib/handoff.js'
 import { reloadDesktopWindows } from './lib/desktop.js'
 import { createReloadBridge, RELOAD_POLL_MS, RELOAD_WATCH_PATH } from './lib/reload-bridge.js'
-import { createUpdater } from './lib/updater.js'
 import { DshBubbleBridge } from './lib/dsh-activity.js'
 import * as autostart from './lib/autostart.js'
 import { applyHub } from './lib/hub/host.mjs'
@@ -61,10 +60,6 @@ export function apply(ctx, rawConfig) {
 
   const supervisor = createSupervisor({ ctx, config, ipc, log })
   const reloadBridge = createReloadBridge({ ctx, log })
-  // npm registry 自动更新（见 lib/auto-update.mjs）：只对 registry 安装的副本生效。
-  // 通过 DSH 官方 pluginManager.updateBundle 更新：它会卸载旧版（本插件 dispose 回收
-  // Python 进程）再装新版并重新 apply（重新 launch），失败自动恢复旧版本。
-  const updater = createUpdater({ ctx, log, config })
   let disposed = false
 
   // ---------------------------------------------------------------- Python -> 插件
@@ -111,31 +106,6 @@ export function apply(ctx, rawConfig) {
       ipc.sendCommand('autostart-state', status.arg, status.detail)
       return
     }
-    if (cmd === 'update-get' || cmd === 'update-set') {
-      // 划词插件自动更新开关（Python 设置页）。Host 写 $DSH_HOME/select-tools-update.json，
-      // 再把权威状态与最近检查摘要经 update-state 回传给设置页。
-      const status = cmd === 'update-set' ? updater.setAutoUpdate(arg === 'on') : updater.describe()
-      if (cmd === 'update-set') log.info(`设置划词插件自动更新：${status.enabled ? '开' : '关'}`)
-      ipc.sendCommand('update-state', status.arg, status.detail)
-      return
-    }
-    if (cmd === 'update-check') {
-      // 划词插件设置页点「检查更新 / 立即更新」：arg='upgrade' 时尝试快进升级，否则只检查。
-      const doUpgrade = arg === 'upgrade'
-      const current = updater.describe(doUpgrade ? '正在检查并更新划词插件…' : '正在检查划词插件更新…')
-      ipc.sendCommand('update-state', current.arg, current.detail)
-      const job = doUpgrade ? updater.checkAndUpgrade({ manual: true }) : updater.checkOnly()
-      void job
-        .then((result) => {
-          const latest = updater.describe(result?.message || '')
-          ipc.sendCommand('update-state', latest.arg, latest.detail)
-        })
-        .catch((error) => {
-          const latest = updater.describe(`检查失败：${error?.message ?? error}`)
-          ipc.sendCommand('update-state', latest.arg, latest.detail)
-        })
-      return
-    }
     if (cmd === 'restart-self') {
       // 悬浮球右键「重启划词工具」（2026-12-01 用户要求）：Python 请宿主把本进程重启一遍。
       // **必须走 supervisor**：它先 sendCommand('quit') 再 terminate、等旧进程退干净，
@@ -169,8 +139,8 @@ export function apply(ctx, rawConfig) {
     try {
       disposeCommand = commands.register({
         name: 'select-tools',
-        description: '划词工具（Desktop 外接插件）：状态 / 重启 / 截图翻译 / 翻译选中 / 记录 / 待办·日历·收藏 / 笔记 / 设置 / 开机自启 / 版本更新 / 退出',
-        input: { hint: '[status|restart|quit|screenshot|translate|records|hub|todo|calendar|favorite|notes|settings|autostart on|off|status|update [status|check]]' },
+        description: '划词工具（Desktop 外接插件）：状态 / 重启 / 截图翻译 / 翻译选中 / 记录 / 待办·日历·收藏 / 笔记 / 设置 / 开机自启 / 退出',
+        input: { hint: '[status|restart|quit|screenshot|translate|records|hub|todo|calendar|favorite|notes|settings|autostart on|off|status]' },
         handler: ({ rawInput }) => {
           const parts = String(rawInput ?? '').trim().split(/\s+/)
           const action = parts[0].toLowerCase()
@@ -225,40 +195,8 @@ export function apply(ctx, rawConfig) {
               }
               return { kind: 'success', text: autostart.statusMessage() }
             }
-            case 'update': {
-              // 版本检测（2026-12-14）：npm registry 自动更新（pluginManager.listVersions / updateBundle）。
-              const sub = (parts[1] ?? '').toLowerCase()
-              if (sub === 'status') {
-                const state = updater.readStatus()
-                const every = config.updateCheckIntervalMs
-                const label = every >= 3600000 ? `${Math.round(every / 3600000)} 小时` : `${Math.round(every / 60000)} 分钟`
-                const lines = [
-                  `插件：${state.name ?? 'dsh-select-tools'}`,
-                  `安装来源：${state.lastCheckResult === 'skipped' ? '非 npm registry（不参与自动更新）' : 'npm registry（由 DSH 插件管理器更新）'}`,
-                  state.currentVersion ? `当前版本：${state.currentVersion}` : '',
-                  state.latestVersion ? `最新可装版本：${state.latestVersion}` : '',
-                  `最近检查：${state.lastCheckAt ?? '从未'}`,
-                  `结果：${updater.describe().detail}`,
-                  state.lastUpgradeAt
-                    ? `最近升级：${state.lastUpgradeAt}（${state.lastUpgradeFrom ?? ''} → ${state.lastUpgradeTo ?? ''}）`
-                    : '最近升级：无',
-                  `自动升级：${updater.isAutoUpdateEnabled() ? '开' : '关'}，间隔 ${label}`,
-                ].filter(Boolean)
-                return { kind: 'success', text: lines.join('\n') }
-              }
-              if (sub === 'check') {
-                // 只检查、不升级：不会停 Python、不会改仓库。
-                void updater.checkOnly()
-                return { kind: 'success', text: '已开始检查 npm 上的版本（只检查，不升级；结果见 /select-tools update status 与插件日志）' }
-              }
-              void updater.checkAndUpgrade({ manual: true }).then((result) => {
-                if (result?.ok) log.info(`手动检查完成：${result.message}`)
-                else log.info(`手动检查结果：${result?.message ?? '未知'}`)
-              })
-              return { kind: 'success', text: '已开始检查并尝试更新到新的稳定版（通过 DSH 插件管理器更新，结果见插件日志 /select-tools update status）' }
-            }
             default:
-              return { kind: 'error', text: `未知动作 ${action}；可用：status / restart / quit / screenshot / translate / records / hub / todo / calendar / favorite / notes / settings / autostart on|off|status / update [status]` }
+              return { kind: 'error', text: `未知动作 ${action}；可用：status / restart / quit / screenshot / translate / records / hub / todo / calendar / favorite / notes / settings / autostart on|off|status` }
           }
         },
       })
@@ -338,10 +276,8 @@ export function apply(ctx, rawConfig) {
   // ---------------------------------------------------------------- 生命周期
   ctx.effect(() => {
     void supervisor.launch()
-    updater.start()
     return async () => {
       disposed = true
-      updater.stop()
       try {
         pollTimer?.()
       } catch {

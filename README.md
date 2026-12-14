@@ -28,7 +28,7 @@ dsh 启动时插件把 Python 进程拉起来，退出时收掉；**没有自己
 | Client 半边 | `lib/client.js` | **浏览器里跑的模块**（`dsh.client` + `exports["./client"]`）：侧栏面板 UI + 「刷新 DSH 界面」轮询 |
 | 划词工具本体 | `app/` | Python + PySide6 常驻进程（`app/run.py`），见 [app/README.md](app/README.md) |
 | Bundle 声明 | `cordis.patch.yml` | loader 的 insert 条目 + 全部配置项 |
-| 自测（宿主） | `tools/selftest.mjs` | 131 项：配置解析 / 文件通道 / 会话投递 / dsh 气泡投影 / 刷新界面 / 进程托管 / hub 路由与工具接线（零依赖） |
+| 自测（宿主） | `tools/selftest.mjs` | 133 项：配置解析 / 文件通道 / 会话投递 / dsh 气泡投影 / 刷新界面 / 进程托管 / hub 路由与工具接线（零依赖） |
 | 自测（自启） | `tools/autostart-selftest.mjs` | 57 项：隔离 DSH_HOME + 独有 Run 项名 + 假 exe |
 | 自测（hub） | `tools/hub-selftest*.mjs` | 待办/收藏文件解析、内存 WebDAV 双向同步、假 CalDAV（令牌/增量/降级/断网）、生日事件 → 联系人（vCard 读写、属性保留、忌日分支）、面板新建 / 删除 / 列表 / 编辑联系人 |
 
@@ -364,16 +364,9 @@ python tools\toolbar_copy_test.py     # 复制按钮与剪贴板恢复的竞态�
 
 ## 九、版本更新
 
-插件按 npm registry 分发：以 `dsh-select-tools@<版本>` 装进 profile（而不是 `link:`）后，会定时通过 DSH 官方插件管理器检查 npm 上的新版本并自动更新。
+插件只按 npm registry 分发，安装和升级都交给 DSH 自带的插件管理（npm）：在 DSH 的插件页手动更新，或由 agent 通过 `plugin_manager` 更新到新版本。版本查询、兼容性检查、失败回滚由 DSH 负责。
 
-- 默认开启自动更新：启动约 45 秒后首次检查，之后每 6 小时一次。只对以 npm registry 方式安装进 profile 的副本生效；`link:`、本地路径、Git 安装只记录「不参与」并跳过，绝不碰开发目录。
-- 只安装新版本中「声明了本插件 bundle、稳定版（非预发布）、未弃用、兼容当前 DSH」的最新一个；预发布、已弃用或不兼容的版本不会安装。
-- 更新通过 DSH 官方 `pluginManager.updateBundle(name, version, { registry })` 完成：DSH 负责移除旧版、安装新版、校验并在失败时恢复旧版本；本插件不直接下载或覆盖任何文件。更新时会卸载旧版本（回收 Python 进程），新版加载后重新拉起划词工具；若 DSH 报告需要重启则重启后生效。
-- 悬浮球设置 → 存储与启动 里有「划词插件自动更新」开关，以及「检查划词插件更新」「立即更新划词插件」按钮；开关保存在状态文件里，优先于配置默认值。
-- 配置项（`cordis.patch.yml`）：`autoUpdate: true`（默认；改为 `false` 则只检查写日志提示、不自动安装）；`updateCheckIntervalMs` 改检查间隔（最小 1 分钟）；`updateFirstDelayMs` 改首次延迟（最小 1 秒）。
-- 手动入口：`/select-tools update` 检查并尝试更新；`/select-tools update check` 只检查不升级；`/select-tools update status` 看上次结果、当前/最新版本与开关。
-- 状态文件：`$DSH_HOME/select-tools-update.json`（记录最近检查时间、结果、当前/最新版本、最近升级前后版本）。
-- 旧的 Git `release` 分支快进更新已移除：它只适用于 `link:` 工作区，npm 安装的副本没有 `.git`。
+插件自身不检查版本、不自动更新：没有升级开关或按钮，没有 `autoUpdate` 相关配置，`/select-tools` 没有 `update` 子命令，也不维护 `select-tools-update.json`。
 
 ## 许可证
 
