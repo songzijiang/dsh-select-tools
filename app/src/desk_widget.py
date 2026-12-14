@@ -478,6 +478,88 @@ class _DockGrip(QWidget):
         painter.end()
 
 
+class _DockStripWindow(QWidget):
+    """多屏防穿屏模式下的独立屏内细条抓手窗口（完全留在当前屏幕内，0 像素侵入相邻屏）。
+
+    当某条边（如上下双屏的下屏顶边）外侧存在另一块屏幕时，把整张卡片推到屏外会导致
+    卡片本体露进相邻屏幕。此时收起态隐藏主窗，仅在当前屏边缘显示这个 DOCK_PEEK 宽/高
+    的细条窗口；外观与 _DockGrip 完全一致，悬停展开、按下左键恢复并可拖动、右键弹菜单。
+    """
+
+    def __init__(self, *, pinned: bool = True, on_press=None, on_context_menu=None):
+        flags = Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
+        if pinned:
+            flags |= Qt.WindowStaysOnTopHint
+        super().__init__(None, flags)
+        self._side = ""
+        self._on_press = on_press
+        self._on_context_menu = on_context_menu
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setCursor(Qt.OpenHandCursor)
+        self.hide()
+
+    def set_pinned(self, pinned: bool) -> None:
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, bool(pinned))
+        if was_visible:
+            self.show()
+            self.raise_()
+
+    def show_at(self, side: str, rect: QRect) -> None:
+        self._side = str(side or "")
+        self.setGeometry(rect)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802
+        side = self._side
+        if side not in DOCK_SIDES:
+            return
+        palette = styles.paper()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        gradient = QLinearGradient(QPointF(0, 0), QPointF(0, self.height()))
+        gradient.setColorAt(0.0, QColor(palette["TOP"]))
+        gradient.setColorAt(1.0, QColor(palette["BOTTOM"]))
+        painter.fillRect(self.rect(), gradient)
+        border = QColor(palette["BORDER"])
+        if side == "right":
+            painter.fillRect(0, 0, 1, self.height(), border)
+        elif side == "left":
+            painter.fillRect(self.width() - 1, 0, 1, self.height(), border)
+        else:
+            painter.fillRect(0, 0, self.width(), 1, border)
+        accent = QColor(_ink("ACCENT"))
+        accent.setAlphaF(0.62)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(accent)
+        if side == "top":
+            x = max(0.0, (self.width() - _DockGrip.LENGTH) / 2.0)
+            y = max(0.0, (self.height() - _DockGrip.THICKNESS) / 2.0)
+            painter.drawRoundedRect(QRectF(x, y, float(_DockGrip.LENGTH), _DockGrip.THICKNESS), 1.5, 1.5)
+        else:
+            y = max(0.0, (self.height() - _DockGrip.LENGTH) / 2.0)
+            x = 1.5 if side == "right" else max(0.0, self.width() - _DockGrip.THICKNESS - 1.5)
+            painter.drawRoundedRect(QRectF(x, y, _DockGrip.THICKNESS, float(_DockGrip.LENGTH)), 1.5, 1.5)
+        painter.end()
+
+    def mousePressEvent(self, event):  # noqa: N802
+        if event.button() == Qt.LeftButton and callable(self._on_press):
+            self._on_press(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event):  # noqa: N802
+        if callable(self._on_context_menu):
+            self._on_context_menu(event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
+
+
 class _PinButton(IconButton):
     """图钉按钮：自绘矢量图钉。
 
@@ -1950,6 +2032,14 @@ class DeskWidget(FloatingWindow):
         self._dock_hover_latched = False
         #: 这次按下时卡片是不是收着的（收起态双击那条细边只展开、不开完整面板）
         self._dock_press_was_collapsed = False
+        #: 多屏防穿屏态：外侧存在相邻屏幕时，收起态隐藏主窗、只显示屏内 6px 细条窗口
+        self._dock_in_screen = False
+        self._dock_strip_hiding = False
+        self._dock_strip = _DockStripWindow(
+            pinned=bool(self.cfg.get("desk_widget_pinned", True)),
+            on_press=self._on_dock_strip_press,
+            on_context_menu=self.context_menu_requested.emit,
+        )
         #: 图钉：钉住 = 永不贴边收起。与「总在最前」(`desk_widget_pinned`) 是两件事
         self._dock_pinned = bool(self.cfg.get("desk_widget_dock_pinned", False))
         #: 外部"现在别收回"的判定回调（鲸鱼娘对话面板开着时由 app 注入）
@@ -2308,6 +2398,13 @@ class DeskWidget(FloatingWindow):
         self.reload()
 
     def hideEvent(self, event):  # noqa: N802
+        if self._dock_strip_hiding:
+            # 多屏防穿屏收起态：主窗藏起来换成屏内细条，但光标轮询与数据定时刷新必须继续跑
+            self._dock_anim.stop()
+            self._drop_overlay.set_active(False)
+            self.whale_nest.set_active_rendering(False)
+            super().hideEvent(event)
+            return
         if self._pos_timer.isActive():
             self._pos_timer.stop()
             self.save_position()
@@ -2317,6 +2414,7 @@ class DeskWidget(FloatingWindow):
         self._dock_watch.stop()
         self._dock_hide_timer.stop()
         self._dock_anim.stop()
+        self._dock_strip.hide()
         if self._dock_side:
             # 动画半途隐藏：对齐到目标形态，下次显示不会卡在半截
             self._dock_progress = self._dock_target
@@ -2327,6 +2425,7 @@ class DeskWidget(FloatingWindow):
 
     def _dismiss(self) -> None:
         """用户主动点击 ✕ 或右键「收起小组件」：隐藏并通知 app 关闭常驻开关。"""
+        self._dock_strip.hide()
         self.hide()
         self.dismissed.emit()
 
@@ -2335,6 +2434,7 @@ class DeskWidget(FloatingWindow):
         # 否则每次重启插件都会把 desk_widget_enabled 改成 False（2026-12-08 根因修复）。
         # 主动关闭入口（右上角 ✕ 按钮与右键菜单）均直接调用 _dismiss()。
         event.ignore()
+        self._dock_strip.hide()
         self.hide()
 
     # ------------------------------------------------------------------ 位置
@@ -2426,22 +2526,42 @@ class DeskWidget(FloatingWindow):
     def toggle_pinned(self, pinned: bool) -> None:
         pinned = bool(pinned)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, pinned)
+        self._dock_strip.set_pinned(pinned)
         try:
             self.cfg["desk_widget_pinned"] = pinned
             self.cfg.save()
         except Exception:
             logger.debug("保存桌面小组件置顶状态失败", exc_info=True)
-        self.show()
-        self.raise_()
+        if self._dock_strip.isVisible():
+            self._dock_strip.raise_()
+        else:
+            self.show()
+            self.raise_()
 
     def is_pinned(self) -> bool:
         return bool(self.windowFlags() & Qt.WindowStaysOnTopHint)
+
+    def is_active(self) -> bool:
+        """小组件当前处于显示态（含多屏防穿屏收起成屏内细条的状态）。"""
+        return bool(self.isVisible() or self._dock_strip.isVisible())
+
+    def raise_front(self) -> None:
+        """把当前可见的小组件形态（整卡或屏内细条）提到前景。"""
+        if self._dock_strip.isVisible():
+            self._dock_strip.raise_()
+        elif self.isVisible():
+            self.raise_()
+
+    def _on_dock_strip_press(self, _global_pos: QPoint) -> None:
+        """在屏内细条上按下左键：立刻在当前屏边缘展开整卡。"""
+        if self._dock_side:
+            self.set_dock_expanded(True, animate=False)
 
     # ----------------------------------------------------- 贴边收起 / 图钉
     #: 三块几何约定（常量见模块顶部 DOCK_*）：
     #:   · 卡片轮廓 = 窗口矩形扣掉四周透明阴影留白（8,8,8,12），吸附判定只看它；
     #:   · 展开态 = 卡片贴住屏幕可用区的外沿，整卡可见；
-    #:   · 收起态 = 窗口再往外推，屏内只留 DOCK_PEEK 宽的一条纸边。
+    #:   · 收起态 = 窗口再往外推（单屏/真外边），或隐藏主窗只留屏内 6px 细条（防穿入相邻屏）。
     #: 形态切换只由 :meth:`_on_dock_watch` 的光标轮询驱动：窗口有一半在屏幕外，
     #: 靠 enterEvent / leaveEvent 判定会漏（透明像素不发事件，动画中途也会丢）。
     def set_external_hold_provider(self, provider) -> None:
@@ -2449,7 +2569,8 @@ class DeskWidget(FloatingWindow):
         self._hold_provider = provider
 
     def edge_dock_enabled(self) -> bool:
-        return bool(self.cfg.get("desk_widget_edge_dock", True))
+        """贴边收起默认常开（不提供菜单/设置开关；想临时固定不收起点右上角图钉）。"""
+        return True
 
     def is_dock_pinned(self) -> bool:
         return bool(self._dock_pinned)
@@ -2502,11 +2623,87 @@ class DeskWidget(FloatingWindow):
             return max(self._dock_avail.left(), min(left, self._dock_avail.right() - card_w + 1))
         return int(self._dock_avail.left() - (card_w - DOCK_PEEK) * (1.0 - progress))
 
+    def _dock_invades_other_screen(self, side: str, avail: QRect) -> bool:
+        """判断沿 ``side`` 把整张卡片推到屏外时，是否会穿进另一块显示屏。
+
+        上下/左右多屏在混合 DPI 或不同分辨率排列下，相邻屏的逻辑坐标之间可能隔着几百像素空隙，
+        但卡片伸出屏外 300~500px 后依然会落进另一块屏（例如下屏顶边收起会露进上屏）。
+        只要外侧存在另一块屏幕且距离不足以完整藏下卡片，就返回 True 改走屏内细条模式。
+        """
+        if side not in DOCK_SIDES or avail.isNull():
+            return False
+        card_w = max(self.card.width(), CARD_WIDTH)
+        card_h = max(self.card.height(), 320)
+        # 额外留 120px 余量覆盖不同屏 DPI 缩放带来的逻辑/物理坐标偏移
+        margin_x = card_w + 120
+        margin_y = card_h + 120
+        for screen in QGuiApplication.screens():
+            geo = screen.geometry()
+            if geo.contains(avail):
+                continue
+            if side == "top":
+                if min(geo.right(), avail.right()) - max(geo.left(), avail.left()) <= 0:
+                    continue
+                if geo.top() < avail.top() and (avail.top() - geo.bottom()) <= margin_y:
+                    return True
+            elif side == "left":
+                if min(geo.bottom(), avail.bottom()) - max(geo.top(), avail.top()) <= 0:
+                    continue
+                if geo.left() < avail.left() and (avail.left() - geo.right()) <= margin_x:
+                    return True
+            elif side == "right":
+                if min(geo.bottom(), avail.bottom()) - max(geo.top(), avail.top()) <= 0:
+                    continue
+                if geo.right() > avail.right() and (geo.left() - avail.right()) <= margin_x:
+                    return True
+        return False
+
+    def _dock_strip_rect(self) -> QRect:
+        """多屏防穿屏细条的精确屏内矩形（避开卡片圆角，100% 落在 ``_dock_avail`` 内）。"""
+        peek = self._dock_peek_rect()
+        if peek.isNull():
+            return QRect()
+        radius = int(getattr(self.card, "RADIUS", 14))
+        if self._dock_side == "top":
+            w = max(48, peek.width() - radius * 2)
+            return QRect(peek.x() + radius, peek.y(), w, DOCK_PEEK)
+        h = max(48, peek.height() - radius * 2)
+        return QRect(peek.x(), peek.y() + radius, DOCK_PEEK, h)
+
     def _apply_dock_frame(self) -> None:
         """按当前进度把窗口摆到贴边位置上（贴的那条边不动，另一轴以锚点居中）。"""
         if self._dock_side not in DOCK_SIDES or self._dock_avail.isNull():
             return
         card = self.card.geometry()
+        self._dock_in_screen = self._dock_invades_other_screen(self._dock_side, self._dock_avail)
+        if self._dock_in_screen:
+            # 防穿屏模式：主窗永远留在当前屏内展开位（绝不越入相邻显示屏）
+            exp_left = self._dock_card_left(1.0)
+            exp_top = self._dock_card_top(1.0)
+            self._dock_moving = True
+            try:
+                self.move(exp_left - card.x(), exp_top - card.y())
+            finally:
+                self._dock_moving = False
+            self._dock_grip.hide()
+            if self._dock_progress < 0.5:
+                if self.isVisible():
+                    self._dock_strip_hiding = True
+                    try:
+                        super().hide()
+                    finally:
+                        self._dock_strip_hiding = False
+                strip_rect = self._dock_strip_rect()
+                if not strip_rect.isNull():
+                    self._dock_strip.show_at(self._dock_side, strip_rect)
+            else:
+                self._dock_strip.hide()
+                if not self.isVisible() and self._shown_once:
+                    super().show()
+                    self.raise_()
+            return
+
+        self._dock_strip.hide()
         left = self._dock_card_left(self._dock_progress)
         top = self._dock_card_top(self._dock_progress)
         self._dock_moving = True
@@ -2562,18 +2759,13 @@ class DeskWidget(FloatingWindow):
         return peek.adjusted(-DOCK_HOVER_PAD, -DOCK_HOVER_PAD, 0, DOCK_HOVER_PAD)
 
     def _edge_is_free(self, side: str, avail: QRect) -> bool:
-        """这条边外面没有别的屏幕：双屏拼接缝是内接边，不该吸附（否则卡片收在屏幕中间）。"""
+        """左右紧贴的双屏拼接缝不自动吸附（避免跨屏拖窗误吸）；上边有防穿屏细条支持始终可吸附。"""
+        if side == "top":
+            return True
         for screen in QGuiApplication.screens():
             geo = screen.geometry()          # 用整屏：任务栏占掉的那一圈不算"另一块屏"
             if geo.contains(avail):
                 continue                     # 就是当前这块屏
-            if side == "top":
-                # 上边：看正上方有没有屏（横向得有重叠）
-                if min(geo.right(), avail.right()) - max(geo.left(), avail.left()) <= 0:
-                    continue
-                if geo.bottom() >= avail.top() - 2 and geo.top() < avail.top() - 2:
-                    return False
-                continue
             # 左右边：只算"横向拼在一起"，上下双屏（纵向不重叠）不是这条边的接缝
             if min(geo.bottom(), avail.bottom()) - max(geo.top(), avail.top()) <= 0:
                 continue
@@ -2657,12 +2849,17 @@ class DeskWidget(FloatingWindow):
         self._dock_watch.stop()
         self._dock_hide_timer.stop()
         was_collapsed = self._dock_progress < 0.999
+        was_strip = self._dock_strip.isVisible()
+        self._dock_strip.hide()
         self._dock_progress = 1.0
         self._dock_target = 1.0
         if was_collapsed:
             self._apply_dock_frame()
+        if was_strip and not self.isVisible() and self._shown_once:
+            super().show()
         self._dock_side = ""
         self._dock_avail = QRect()
+        self._dock_in_screen = False
         self._dock_grip.hide()
         self._dock_hover_latched = False
         self._sync_dock_rendering(True)
@@ -2690,7 +2887,8 @@ class DeskWidget(FloatingWindow):
             # 开始收：按"光标现在是否已经压在条上"定 latch，免得刚收好就被自己弹回来
             self._dock_hover_latched = self._dock_hover_zone().contains(QCursor.pos())
         self._sync_dock_rendering(target > 0.5)
-        if abs(self._dock_progress - target) < 0.001 or not animate:
+        in_screen = self._dock_invades_other_screen(self._dock_side, self._dock_avail)
+        if abs(self._dock_progress - target) < 0.001 or not animate or in_screen:
             self._dock_anim.stop()
             self._dock_progress = target
             self._apply_dock_frame()
@@ -2720,7 +2918,7 @@ class DeskWidget(FloatingWindow):
             self.dock_collapsed_changed.emit(not expanded)
 
     def _on_dock_watch(self) -> None:
-        if self._dock_side not in DOCK_SIDES or not self.isVisible():
+        if self._dock_side not in DOCK_SIDES or not self.is_active():
             return
         if not self.edge_dock_enabled() or self._dock_pinned:
             self.release_dock()
@@ -2773,7 +2971,7 @@ class DeskWidget(FloatingWindow):
         return False
 
     def _on_dock_hide_timeout(self) -> None:
-        if not self._dock_side or not self.isVisible():
+        if not self._dock_side or not self.is_active():
             return
         if self._dock_hold_active():
             return

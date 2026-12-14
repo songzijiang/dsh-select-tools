@@ -1322,6 +1322,15 @@ def main() -> int:
     bubble.dismiss(immediate=True)
     app.processEvents()
 
+    # 靠边收起默认常开，且不再在右键菜单显示开关项
+    controller.cfg["ball_edge_dock"] = False
+    check("悬浮球靠边收起默认常开（忽略旧配置 False）", ball._edge_dock_enabled() is True)
+    dock_menu = ball._build_menu()
+    menu_labels = [act.text() for act in dock_menu.actions()]
+    check("右键菜单不再显示「靠边收起」开关", "靠边收起" not in menu_labels, str(menu_labels))
+    del dock_menu
+    controller.cfg["ball_edge_dock"] = True
+
     # 收尾：换回真实屏幕，球回到屏幕中间（后面的用例不靠吸附状态）
     ball_mod.screen_available_rect = real_avail_dock
     ball_mod.clamp_rect = real_clamp_dock

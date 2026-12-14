@@ -52,7 +52,9 @@ console.log('parseConfig')
 {
   const fallback = parseConfig(null)
   check('默认 enabled=true', fallback.enabled === true)
-  check('默认 autoUpdate=false', fallback.autoUpdate === false)
+  check('默认 autoUpdate=true', fallback.autoUpdate === true)
+  check('默认 updateFirstDelayMs=45000', fallback.updateFirstDelayMs === 45000)
+  check('updateFirstDelayMs 下限生效（>=1000）', parseConfig({ updateFirstDelayMs: 5 }).updateFirstDelayMs === 45000)
   check('默认 appDir 指向 app/', fallback.appDir.replace(/\\/g, '/').endsWith('/app'), fallback.appDir)
   const parsed = parseConfig({
     enabled: false,

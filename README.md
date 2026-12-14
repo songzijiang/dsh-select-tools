@@ -364,22 +364,16 @@ python tools\toolbar_copy_test.py     # 复制按钮与剪贴板恢复的竞态�
 
 ## 九、版本更新
 
-插件会跟踪本仓库的 **release 分支**：精确名 `release`，或以 `release/` 开头的分支
-（如 `release/0.6`）。其它分支（`master`、`dev`、`feature/*`）一律无视，绝不自动切换。
+插件按 npm registry 分发：以 `dsh-select-tools@<版本>` 装进 profile（而不是 `link:`）后，会定时通过 DSH 官方插件管理器检查 npm 上的新版本并自动更新。
 
-- 默认每 6 小时检查一次（首次检查在启动约 45 秒后），**默认 `autoUpdate: false`（仅检测并写日志提示，不自动拉取覆盖）**。
-- 如需自动升级，可在**悬浮球设置 → 存储与启动**直接打开「划词插件自动更新」开关（同时提供「检查划词插件更新」与「立即更新划词插件」按钮），或在 `cordis.patch.yml` 中设置 `autoUpdate: true`，或运行 `/select-tools update` 手动升级：
-  仅当工作区干净、且本地提交是远端提交的祖先（可快进）时执行：先停掉 Python 进程 → 复查工作区 → `git fetch` → 快进到该分支 → 重新拉起 Python。
-- 只在 `main` / `master` 或 `release*` 分支上升级；在 `dev`、`feature/*` 等分支上只记录日志，
-  不自动切换分支。
-- 工作区有未提交改动、本地提交已分叉、或本地 `release` 分支含未推送提交时只写日志，不强行覆盖。
-- 升级中途失败会恢复 Python 进程，并写状态文件；没有 remote、不是 git 仓库、网络失败都只降级为日志。
-- 宿主侧 JS 代码更新后需要**重启 DSH** 才生效；Python 侧随升级自动重启。
-- 配置项（`cordis.patch.yml`）：`autoUpdate: false`（默认，只提示不升级；设为 `true` 才开启后台自动快进升级）；
-  `updateCheckIntervalMs` 改检查间隔（最小 1 分钟）。
-- 手动入口：`/select-tools update` 检查并尝试升级；`/select-tools update check` 只检查不升级；
-  `/select-tools update status` 看上次结果。
-- 状态文件：`$DSH_HOME/select-tools-update.json`。
+- 默认开启自动更新：启动约 45 秒后首次检查，之后每 6 小时一次。只对以 npm registry 方式安装进 profile 的副本生效；`link:`、本地路径、Git 安装只记录「不参与」并跳过，绝不碰开发目录。
+- 只安装新版本中「声明了本插件 bundle、稳定版（非预发布）、未弃用、兼容当前 DSH」的最新一个；预发布、已弃用或不兼容的版本不会安装。
+- 更新通过 DSH 官方 `pluginManager.updateBundle(name, version, { registry })` 完成：DSH 负责移除旧版、安装新版、校验并在失败时恢复旧版本；本插件不直接下载或覆盖任何文件。更新时会卸载旧版本（回收 Python 进程），新版加载后重新拉起划词工具；若 DSH 报告需要重启则重启后生效。
+- 悬浮球设置 → 存储与启动 里有「划词插件自动更新」开关，以及「检查划词插件更新」「立即更新划词插件」按钮；开关保存在状态文件里，优先于配置默认值。
+- 配置项（`cordis.patch.yml`）：`autoUpdate: true`（默认；改为 `false` 则只检查写日志提示、不自动安装）；`updateCheckIntervalMs` 改检查间隔（最小 1 分钟）；`updateFirstDelayMs` 改首次延迟（最小 1 秒）。
+- 手动入口：`/select-tools update` 检查并尝试更新；`/select-tools update check` 只检查不升级；`/select-tools update status` 看上次结果、当前/最新版本与开关。
+- 状态文件：`$DSH_HOME/select-tools-update.json`（记录最近检查时间、结果、当前/最新版本、最近升级前后版本）。
+- 旧的 Git `release` 分支快进更新已移除：它只适用于 `link:` 工作区，npm 安装的副本没有 `.git`。
 
 ## 许可证
 

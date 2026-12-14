@@ -4661,8 +4661,8 @@ class ChatBall(QObject):
         self.ball.move(avail.right() - sz - 12, avail.center().y() - sz // 2)
 
     def _edge_dock_enabled(self) -> bool:
-        """「靠边收起」开关（配置项 ball_edge_dock，默认开）。"""
-        return bool(self.cfg.get("ball_edge_dock", True))
+        """悬浮球「靠边收起」默认常开（不在菜单/设置页暴露关闭入口）。"""
+        return True
 
     def save_position(self) -> None:
         """记住位置：存的永远是**展开态**的球位置（收起时窗口只有窄条宽，不能存它），
@@ -4731,12 +4731,14 @@ class ChatBall(QObject):
         self.apply_appearance()
 
     def _set_edge_dock(self, enabled: bool) -> None:
-        """切换「靠边收起」：写回配置、立刻生效，并把当前状态复位为展开。
+        """切换「靠边收起」：同时联动悬浮球与桌面小组件（无论是否入住）。
 
         关掉后不吸附也不收起（拖动照旧自由摆放）；重新打开要等下一次松手才吸附 ——
         复位成展开态是为了让用户看清开关确实生效了，而不是还挂着一条窄弧。
         """
-        self.cfg["ball_edge_dock"] = bool(enabled)
+        enabled = bool(enabled)
+        self.cfg["ball_edge_dock"] = enabled
+        self.cfg["desk_widget_edge_dock"] = enabled
         # 关掉时把"上次收在哪一边"也清掉，否则下次打开会突然以收起形态冒出来
         if not enabled:
             self.cfg["ball_dock_side"] = ""
@@ -4805,16 +4807,7 @@ class ChatBall(QObject):
         self._act_desk_widget.setChecked(bool(self.cfg.get("desk_widget_enabled", True)))
         self._act_desk_widget.setToolTip(
             "在桌面右上角常驻一张小卡片（日程 + 待办/收藏）\n"
-            "卡片上右键可以切换「总在最前」、收起或打开完整面板")
-        # 「靠边收起」（2026-12-01 用户要求）：球拖到屏幕左/右边缘、真的碰到边才吸附贴边、
-        # 收成贴边窄条（2026-12-02：靠近但没碰到不再吸走）；鼠标移上去立刻展开。
-        # 勾选状态与配置项 ball_edge_dock 同步，取消勾选后球可以自由摆放（切换后立刻复位成展开态）。
-        self._act_edge_dock = menu.addAction("靠边收起")
-        self._act_edge_dock.setCheckable(True)
-        self._act_edge_dock.setChecked(self._edge_dock_enabled())
-        self._act_edge_dock.setToolTip(
-            "拖到屏幕左/右边缘、球体碰到边时松手才吸附并收起为贴边窄条，\n"
-            "鼠标悬停即展开；取消勾选后可自由停靠在屏幕任意位置。")
+            "卡片右上角图钉可固定不贴边收起")
         self._act_restart_self = menu.addAction("重启划词工具")
         self._act_restart_self.setToolTip(
             "把这个程序重启一遍（约 2~5 秒后球会自己回来）。\n"
@@ -4883,8 +4876,6 @@ class ChatBall(QObject):
             self.request_settings.emit()
         elif chosen is self._act_desk_widget:
             self.toggle_desk_widget.emit(bool(self._act_desk_widget.isChecked()))
-        elif chosen is self._act_edge_dock:
-            self._set_edge_dock(bool(self._act_edge_dock.isChecked()))
         elif chosen is self._act_restart_self:
             self.request_restart_self.emit()
         elif chosen is self._act_reload_dsh:

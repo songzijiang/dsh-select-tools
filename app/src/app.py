@@ -267,7 +267,7 @@ class SelectionToolsApp(QObject):
         self.ball.toggle_desk_widget.connect(self.set_desk_widget_enabled)
         # 悬浮球 ↔ 桌面小组件：拖入直接住进小组件（脱掉透明气泡），拎出来套回透明悬浮气泡
         self._pulling_whale_from_desk = False
-        self.ball.set_desk_visible_provider(lambda: self.desk_widget.isVisible())
+        self.ball.set_desk_visible_provider(lambda: self.desk_widget.is_active())
         self.ball.ball_drag_moved.connect(self._on_ball_drag_moved)
         self.ball.ball_drop_requested.connect(self._on_ball_drop_requested)
         self.ball.request_dock_to_desk.connect(lambda: self.dock_ball_into_desk_widget(animate=True))
@@ -338,7 +338,7 @@ class SelectionToolsApp(QObject):
             except Exception:
                 logger.warning("显示桌面小组件失败", exc_info=True)
                 desk_enabled = False
-        if desk_enabled and resident_saved and self.desk_widget.isVisible():
+        if desk_enabled and resident_saved and self.desk_widget.is_active():
             self.dock_ball_into_desk_widget(animate=False, persist=False)
         else:
             if resident_saved:
@@ -2333,8 +2333,8 @@ class SelectionToolsApp(QObject):
         """重启/冷启动后补提一次层级，避免桌面小组件被同时启动的窗口压在后面。"""
         if self._quitting or self._restarting:
             return
-        if bool(self.cfg.get("desk_widget_enabled", True)) and self.desk_widget.isVisible():
-            self.desk_widget.raise_()
+        if bool(self.cfg.get("desk_widget_enabled", True)) and self.desk_widget.is_active():
+            self.desk_widget.raise_front()
 
     def _on_desk_widget_dismissed(self) -> None:
         """卡片上主动点了 ✕ 或右键收起：记下来，下次启动不再自动弹（重启/退出期间忽略）。"""
@@ -2347,7 +2347,7 @@ class SelectionToolsApp(QObject):
 
     # ------------------------------------------------- 悬浮球 ↔ 桌面小组件入住协同
     def _is_point_over_desk_widget(self, point: QPoint) -> bool:
-        if not self.desk_widget.isVisible():
+        if not self.desk_widget.is_active():
             return False
         # 贴边收起时只剩屏边一条细边：不能当成"把球拖进去"的落点
         if self.desk_widget.is_dock_collapsed():
@@ -2381,7 +2381,7 @@ class SelectionToolsApp(QObject):
 
     def dock_ball_into_desk_widget(self, *, animate: bool = True, persist: bool = True) -> bool:
         """把鲸鱼娘住进待办桌面小组件内部（去掉透明悬浮气泡，开启小组件内互动与信息）。"""
-        if not self.desk_widget.isVisible():
+        if not self.desk_widget.is_active():
             return False
         self.desk_widget.set_whale_resident(True, animate=animate)
         self.ball.set_resident_in_desk(

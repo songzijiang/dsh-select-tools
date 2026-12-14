@@ -40,12 +40,13 @@
         maxRestarts: 20
         # Python → 插件 的请求目录轮询间隔
         pollIntervalMs: 2000
-        # ---- 版本检测（lib/updater.js）----
-        # 只跟踪本仓库的 release / release/* 分支，其它分支一律无视。
-        # 默认 autoUpdate=false：仅检测并写日志提示，不自动拉取覆盖；需要自动升级时手动改为 true，
-        # 或运行 /select-tools update 手动升级。升级前会停掉 Python 进程，升级后自动拉起；
-        # 宿主侧 JS 改动要重启 DSH 才生效。
-        autoUpdate: false
+        # ---- 自动更新（lib/auto-update.mjs）----
+        # 只对以 npm registry 方式装进 profile 的副本生效；link:/本地路径不参与。
+        # 定时检查 npm 上的新版本，只装「声明了 bundle、稳定版、未弃用、兼容当前 DSH」的最新版，
+        # 通过 DSH 官方 pluginManager.updateBundle 完成（失败自动恢复旧版本）。
+        # autoUpdate 默认 true；改为 false 则只检查提示不自动安装，设置页的开关（状态文件）优先。
+        # updateFirstDelayMs 可调首次检查延迟（默认 45000）；升级会先卸载旧版（回收 Python）再装新版。
+        autoUpdate: true
         updateCheckIntervalMs: 21600000
         # ---- 日历 · 待办 · 收藏 ----
         # 这里只是**首次默认值**；面板（设置选项卡）里保存的选择优先，存在

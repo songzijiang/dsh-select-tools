@@ -61,14 +61,10 @@ export function apply(ctx, rawConfig) {
 
   const supervisor = createSupervisor({ ctx, config, ipc, log })
   const reloadBridge = createReloadBridge({ ctx, log })
-  // 版本检测：只认 release / release/*（见 lib/updater.js）。升级前暂停 Python、
-  // 升级后重新拉起；宿主侧 JS 改动要重启 DSH 才生效，会在日志里提示。
-  const updater = createUpdater({
-    log,
-    config,
-    beforeUpgrade: () => supervisor.pause(),
-    afterUpgrade: () => supervisor.resume(),
-  })
+  // npm registry 自动更新（见 lib/auto-update.mjs）：只对 registry 安装的副本生效。
+  // 通过 DSH 官方 pluginManager.updateBundle 更新：它会卸载旧版（本插件 dispose 回收
+  // Python 进程）再装新版并重新 apply（重新 launch），失败自动恢复旧版本。
+  const updater = createUpdater({ ctx, log, config })
   let disposed = false
 
   // ---------------------------------------------------------------- Python -> 插件
@@ -230,19 +226,21 @@ export function apply(ctx, rawConfig) {
               return { kind: 'success', text: autostart.statusMessage() }
             }
             case 'update': {
-              // 版本检测（2026-12-14）：仅跟踪 release / release/* 分支。
+              // 版本检测（2026-12-14）：npm registry 自动更新（pluginManager.listVersions / updateBundle）。
               const sub = (parts[1] ?? '').toLowerCase()
               if (sub === 'status') {
                 const state = updater.readStatus()
                 const every = config.updateCheckIntervalMs
                 const label = every >= 3600000 ? `${Math.round(every / 3600000)} 小时` : `${Math.round(every / 60000)} 分钟`
                 const lines = [
-                  `仓库：${state.pluginRoot ?? '(未初始化)'}`,
+                  `插件：${state.name ?? 'dsh-select-tools'}`,
+                  `安装来源：${state.lastCheckResult === 'skipped' ? '非 npm registry（不参与自动更新）' : 'npm registry（由 DSH 插件管理器更新）'}`,
+                  state.currentVersion ? `当前版本：${state.currentVersion}` : '',
+                  state.latestVersion ? `最新可装版本：${state.latestVersion}` : '',
                   `最近检查：${state.lastCheckAt ?? '从未'}`,
-                  `结果：${state.lastCheckResult ?? '未知'}`,
-                  state.branch ? `分支：${state.branch}` : '',
+                  `结果：${updater.describe().detail}`,
                   state.lastUpgradeAt
-                    ? `最近升级：${state.lastUpgradeAt}（${String(state.lastUpgradeFrom ?? '').slice(0, 8)} → ${String(state.lastUpgradeTo ?? '').slice(0, 8)}）`
+                    ? `最近升级：${state.lastUpgradeAt}（${state.lastUpgradeFrom ?? ''} → ${state.lastUpgradeTo ?? ''}）`
                     : '最近升级：无',
                   `自动升级：${updater.isAutoUpdateEnabled() ? '开' : '关'}，间隔 ${label}`,
                 ].filter(Boolean)
@@ -251,13 +249,13 @@ export function apply(ctx, rawConfig) {
               if (sub === 'check') {
                 // 只检查、不升级：不会停 Python、不会改仓库。
                 void updater.checkOnly()
-                return { kind: 'success', text: '已开始检查版本（只检查，不升级；结果见 /select-tools update status 与插件日志）' }
+                return { kind: 'success', text: '已开始检查 npm 上的版本（只检查，不升级；结果见 /select-tools update status 与插件日志）' }
               }
               void updater.checkAndUpgrade({ manual: true }).then((result) => {
                 if (result?.ok) log.info(`手动检查完成：${result.message}`)
                 else log.info(`手动检查结果：${result?.message ?? '未知'}`)
               })
-              return { kind: 'success', text: '已开始检查并尝试升级（只跟踪 release 分支，结果见插件日志 /select-tools update status）' }
+              return { kind: 'success', text: '已开始检查并尝试更新到新的稳定版（通过 DSH 插件管理器更新，结果见插件日志 /select-tools update status）' }
             }
             default:
               return { kind: 'error', text: `未知动作 ${action}；可用：status / restart / quit / screenshot / translate / records / hub / todo / calendar / favorite / notes / settings / autostart on|off|status / update [status]` }

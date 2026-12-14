@@ -766,18 +766,71 @@ def main() -> int:
           left_of_card >= avail.left() + dw.DOCK_KEEP_PAD,
           f"card.left={left_of_card} avail.left={avail.left()}")
 
-    # 总开关
-    widget.set_edge_dock_enabled(False)
-    widget._dock_watch.stop()
-    check("关掉贴边收起就退出吸附", widget.dock_side() == "", widget.dock_side())
-    check("关掉后连「收在哪一边」也忘掉",
-          (widget.cfg.get("desk_widget_dock_side") or "") == "",
-          str(widget.cfg.get("desk_widget_dock_side")))
+    # 靠边收起默认常开（忽略旧配置中的 False；卡片右上角图钉仍可固定不收起）
+    widget.cfg["desk_widget_edge_dock"] = False
+    check("贴边收起默认常开（不受旧配置 False 影响）", widget.edge_dock_enabled() is True, "")
     _park_at_left_edge(widget)
-    check("关掉贴边收起后边上也不吸", widget.dock_side_for() == "", widget.dock_side_for())
-    check("开关状态写进配置", widget.cfg.get("desk_widget_edge_dock") is False, "")
-    widget.set_edge_dock_enabled(True)
-    widget._dock_watch.stop()
+    check("旧配置 False 时贴边依然可吸附", widget.dock_side_for() == "left", widget.dock_side_for())
+    widget.cfg["desk_widget_edge_dock"] = True
+
+    # 多屏防穿屏（复现上下双屏下屏顶边收起穿入上屏的 bug）
+    class _FakeScreen:
+        def __init__(self, geo, av=None):
+            self._geo = geo
+            self._av = av or geo
+
+        def geometry(self):
+            return self._geo
+
+        def availableGeometry(self):
+            return self._av
+
+    from PySide6.QtCore import QRect as _QRect
+    upper_geo = _QRect(2560, 156, 1536, 864)
+    lower_geo = _QRect(2409, 1440, 1536, 864)
+    lower_avail = _QRect(2409, 1440, 1536, 816)
+    real_screens = dw.QGuiApplication.screens
+    real_avail_fn = dw.screen_available_rect
+    try:
+        dw.QGuiApplication.screens = staticmethod(
+            lambda: [_FakeScreen(upper_geo), _FakeScreen(lower_geo, lower_avail)]
+        )
+        dw.screen_available_rect = lambda _pt=None: _QRect(lower_avail)
+        widget.release_dock(persist=False)
+        widget._dock_watch.stop()
+        widget.move(lower_avail.center().x(), lower_avail.top() - card_x)
+        check("上下双屏下屏顶边允许吸附", widget.dock_side_for() == "top", widget.dock_side_for())
+        check("检测到上边滑出会侵入上屏",
+              widget._dock_invades_other_screen("top", lower_avail) is True, "")
+        widget.dock_to("top", animate=False)
+        widget._dock_watch.stop()
+        app.processEvents()
+        check("防穿屏收起态：主窗隐藏、屏内细条可见且 is_active() 为 True",
+              (not widget.isVisible()) and widget._dock_strip.isVisible() and widget.is_active(),
+              f"main={widget.isVisible()} strip={widget._dock_strip.isVisible()}")
+        strip_geo = widget._dock_strip.geometry()
+        check("屏内细条 100% 留在下屏内，与上屏零重叠",
+              lower_avail.contains(strip_geo) and not strip_geo.intersects(upper_geo),
+              f"strip={strip_geo} upper={upper_geo}")
+        check("主窗几何留在下屏内，未推入上屏",
+              widget.card_frame_rect().top() >= lower_avail.top()
+              and not widget.card_frame_rect().intersects(upper_geo),
+              f"card={widget.card_frame_rect()}")
+        widget.set_dock_expanded(True, animate=False)
+        widget._dock_watch.stop()
+        app.processEvents()
+        check("防穿屏展开态：细条隐藏、主窗在下屏顶边完整可见",
+              widget.isVisible() and (not widget._dock_strip.isVisible())
+              and widget.card_frame_rect().top() == lower_avail.top(),
+              f"main={widget.isVisible()} strip={widget._dock_strip.isVisible()} top={widget.card_frame_rect().top()}")
+        widget.release_dock(persist=False)
+        widget._dock_watch.stop()
+    finally:
+        dw.QGuiApplication.screens = real_screens
+        dw.screen_available_rect = real_avail_fn
+        widget.move(avail.center().x(), avail.center().y())
+        widget.show()
+        widget._dock_watch.stop()
 
     # 豁免：在待办输入框打字 / 菜单开着 / 鲸鱼娘对话面板开着时不收回
     widget.activateWindow()

@@ -203,8 +203,8 @@ class SettingsWindow(FloatingWindow):
         lay_app.addWidget(self.ball_style_hint)
 
         fixed_hint = QLabel(
-            "主题 / 配色 / 不透明度 / 互动粒子 / 贴边收起 已从界面移除，保持当前取值；"
-            "需要调整时编辑 config.json 里的对应项。"
+            "主题 / 配色 / 不透明度 / 互动粒子 已从界面移除，保持当前取值；"
+            "靠边收起默认常开，需要调整其余项时可编辑 config.json。"
         )
         fixed_hint.setObjectName("Hint")
         fixed_hint.setWordWrap(True)
