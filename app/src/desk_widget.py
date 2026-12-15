@@ -405,6 +405,11 @@ class _Section(QWidget):
     def add(self, widget: QWidget) -> QWidget:
         widget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.rows.insertWidget(max(0, self.rows.count() - 1), widget)   # 插在弹簧之前
+        # 新加进布局的子控件此时还是隐藏态，Qt 要到下一轮事件循环才自动 show；
+        # 在那之前布局把隐藏项当空（sizeHint 0，宽度还是默认 100px）。勾完待办
+        # 会重建这些行并当帧重画，这里先在父级可见时立刻 show，布局当帧就能算准。
+        if self.isVisible():
+            widget.show()
         return widget
 
 
@@ -2111,6 +2116,14 @@ class DeskWidget(FloatingWindow):
         self._hold_provider = None
         self._data: dict | None = None
         self._sig: tuple | None = None
+        #: 真正画到屏上的那份数据的签名。隐藏时数据先到只存不画，这时 _sig 已更新、
+        #: _rendered_sig 还是旧值；重新显示后的 reload 即使签名与上次相同也要补渲染，
+        #: 否则界面永远停在初始的「正在读取…」（鲸鱼娘摘要却已是新数据）。
+        self._rendered_sig: tuple | None = None
+        #: 当前屏上待办 / 收藏列表实际呈现的内容键（乐观摘掉一行后也要跟着改）。
+        #: 同步回来的数据键与之比较，相同才跳过重建；不能拿被乐观改过的 _data 来比。
+        self._todo_rendered_key: tuple | None = None
+        self._favorite_rendered_key: tuple | None = None
         #: 上一轮记录的读取错误（同一组错误只进日志一次）
         self._last_errors: list = []
         self._busy = False
@@ -2463,6 +2476,10 @@ class DeskWidget(FloatingWindow):
                 self._dock_progress = self._dock_target
                 self._apply_dock_frame()
                 self._sync_dock_rendering(self._dock_target > 0.5)
+        # 隐藏期间数据到了只存没画（_on_loaded 的隐藏分支）：重新显示时立刻补画，
+        # 别等 reload 回来——那时签名往往没变，界面会一直停在「正在读取…」。
+        if self._data is not None and self._rendered_sig != self._sig:
+            self._render()
         self.reload()
 
     def hideEvent(self, event):  # noqa: N802
@@ -3324,9 +3341,9 @@ class DeskWidget(FloatingWindow):
         self._sig = sig
         # 内容真的变了才重建控件（每次刷新都重排会让勾选态闪烁、文本跟着跳）；
         # 没变时只把日期换成今天 —— 跨过零点那一次就在这一行里完成。
-        if previous is None or force or sig != self._signature(previous):
+        if (previous is None or force or sig != self._signature(previous)
+                or self._rendered_sig != sig):
             self._render()
-            self._fit_height()
         else:
             self._refresh_clock()
             self._sync_whale_summary()
@@ -3383,7 +3400,17 @@ class DeskWidget(FloatingWindow):
         隐藏子控件（如移走鲸鱼娘小窝、切到条目更少的收藏页）的同一帧，Qt 布局的
         sizeHint / minimumSize 缓存尚未刷新；先显式 invalidate + activate 再量，
         否则窗口高度会卡在旧值缩不回去。
+
+        只失效窗口与 card 的布局还不够：每段列表内部的 box/rows 布局也各自缓存着
+        上一次的行高合计。勾掉一行（``_optimistic_complete`` 把行就地摘掉）后若
+        不先同步 activate 这些内部布局，``sizeHint()`` 读到的仍是旧高度，要等下一轮
+        事件循环才缩，表现成"下面空一截、过一下才跳回去"。
         """
+        for section in (self.event_section, self.todo_section, self.favorite_section):
+            lay = section.layout()
+            if lay is not None:
+                lay.invalidate()
+                lay.activate()
         for lay in (self.body, self.layout()):
             if lay is not None:
                 lay.invalidate()
@@ -3422,8 +3449,13 @@ class DeskWidget(FloatingWindow):
         # 头部只放日期：未完成数已经在「待办」选项卡上，这里再写一遍是重复
         self._show_errors(data.get("errors") or [])
         self._sync_tab_labels()
+        # 重建行之后先让布局把新行的宽度/高度落定、窗口尺寸改对，再同步鲸鱼娘摘要
+        # （它内部会 win.repaint 整窗）并整窗重画。顺序反了会按新行还是默认 100px
+        # 宽时画出来（标题被按 100px 截断，随后才撑满到 268px）。
+        self._fit_height()
         self._sync_whale_summary()
         self._repaint()
+        self._rendered_sig = self._sig
 
     def _show_errors(self, errors: list) -> None:
         """哪一块读不到、为什么。
@@ -3492,6 +3524,9 @@ class DeskWidget(FloatingWindow):
             section.add(label)
         self._fit_height()
         self._repaint()
+        self._rendered_sig = None
+        self._todo_rendered_key = None
+        self._favorite_rendered_key = None
 
     def _render_events(self, events: list[dict], now: datetime) -> None:
         section = self.event_section
@@ -3536,6 +3571,7 @@ class DeskWidget(FloatingWindow):
     def _render_todos(self, data: dict | None) -> None:
         section = self.todo_section
         section.clear()
+        self._todo_rendered_key = self._todo_view_key(data)
         if not data:
             label = QLabel("待办读不到", section)
             label.setStyleSheet(
@@ -3575,6 +3611,7 @@ class DeskWidget(FloatingWindow):
     def _render_favorites(self, data: dict | None) -> None:
         section = self.favorite_section
         section.clear()
+        self._favorite_rendered_key = self._favorite_view_key(data)
         items = (data or {}).get("items") or []
         if not items:
             label = QLabel("还没有收藏", section)
@@ -3633,6 +3670,16 @@ class DeskWidget(FloatingWindow):
         if isinstance(todo, dict):
             todo["open"] = max(0, int(todo.get("open") or 0) - 1)
             self._sync_tab_labels()
+        # 屏上已少了这一行：把"实际渲染键"同步改掉（不改 _data 的 tasks，那是在冒充
+        # 磁盘真相）。正常条数下同步回来的键会与它相等 → 跳过重建；超过上限 / 最后
+        # 一条时键对不上 → 重读后会补位下一行或显示「全部完成」。
+        key = self._todo_rendered_key
+        if key and key[0] == "list":
+            texts = list(key[1])
+            raw = str(getattr(row, "raw_text", "") or row.text or "")
+            if raw in texts:
+                texts.remove(raw)
+            self._todo_rendered_key = ("list", tuple(texts), key[2])
         self._fit_height()
         self._repaint()
 
@@ -3749,6 +3796,8 @@ class DeskWidget(FloatingWindow):
 
     def _on_lists_loaded(self, data: dict) -> None:
         self._lists_busy = False
+        rendered_was_current = (self._rendered_sig is not None
+                                and self._rendered_sig == self._sig)
         list_sig = data.get("_list_sig")
         if list_sig:
             self._list_sig = list_sig
@@ -3756,25 +3805,75 @@ class DeskWidget(FloatingWindow):
             # 首次全量读还没回来：交给它铺，别铺半份
             self._drain_lists_pending()
             return
+        old_todo = self._data.get("todo") or {}
+        old_counts = (int(old_todo.get("open") or 0), int(old_todo.get("done") or 0))
         merged = dict(self._data)
+        todo_changed = ("todo" in data
+                        and self._todo_view_key(data.get("todo"))
+                        != self._todo_rendered_key)
+        favorites_changed = ("favorites" in data
+                             and self._favorite_view_key(data.get("favorites"))
+                             != self._favorite_rendered_key)
         if "todo" in data:
             merged["todo"] = data.get("todo")
         if "favorites" in data:
             merged["favorites"] = data.get("favorites")
         self._data = merged
         self._sig = self._signature(self._data)
+        new_todo = merged.get("todo") or {}
+        counts_changed = old_counts != (int(new_todo.get("open") or 0),
+                                        int(new_todo.get("done") or 0))
         if not self.isVisible():
             self._drain_lists_pending()
             return
-        if "todo" in data:
+        # 写回后的重读、后台同步拉回同一份内容时，数据源虽然动过（mtime / ETag 变了），
+        # 屏上要画的东西没变：不重建行、不重新量高、不重画，避免无意义的闪烁。
+        if not (todo_changed or favorites_changed):
+            if counts_changed:
+                # 鲸鱼娘的气泡/状态栏计数要跟着新数据走，但不重建列表、不重新量高。
+                self._sync_whale_summary()
+            if rendered_was_current:
+                # 只有进入前整窗已经画的是这份数据时才可推进；隐藏期只存了数据、
+                # 日程区还没画的情况下不能冒充"已渲染"，要让 _on_loaded 补 _render。
+                self._rendered_sig = self._sig
+            self._drain_lists_pending()
+            return
+        if todo_changed:
             self._render_todos(self._data.get("todo"))
-        if "favorites" in data:
+        if favorites_changed:
             self._render_favorites(self._data.get("favorites"))
         self._sync_tab_labels()
-        self._sync_whale_summary()
         self._fit_height()
+        self._sync_whale_summary()       # 内部会 win.repaint：放在尺寸落定之后
         self._repaint()
+        if rendered_was_current:
+            self._rendered_sig = self._sig
         self._drain_lists_pending()
+
+    @staticmethod
+    def _todo_view_key(todo: dict | None) -> tuple:
+        """待办列表真正画到屏上的内容（判断重读的数据与当前界面是否同一份）。"""
+        if not isinstance(todo, dict):
+            return ()
+        if not todo.get("exists"):
+            return ("empty",)
+        tasks = todo.get("tasks") or []
+        open_tasks = [str(task.get("text") or "") for task in tasks if not task.get("done")]
+        if not open_tasks:
+            return ("done",)
+        return ("list", tuple(open_tasks[:MAX_TODOS]),
+                max(0, len(open_tasks) - MAX_TODOS))
+
+    @staticmethod
+    def _favorite_view_key(favorites: dict | None) -> tuple:
+        """收藏列表真正画到屏上的内容（同上）。"""
+        if not isinstance(favorites, dict):
+            return ()
+        items = favorites.get("items") or []
+        return (int(favorites.get("total") or 0),
+                tuple((str(item.get("title") or item.get("name") or ""),
+                       str(item.get("path") or ""))
+                      for item in items[:MAX_FAVORITES]))
 
     # ------------------------------------------------------------------ 主题
     def _restyle_input(self) -> None:

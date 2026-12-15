@@ -991,6 +991,220 @@ def main() -> int:
           any(text_of(empty.todo_section.rows.itemAt(i).widget()) == "全部完成"
               for i in range(empty.todo_section.rows.count())))
 
+    # ------------------------------------- 10. 勾选后的宽度 / 闪烁（2026-12-14 用户反馈）
+    # 完成一条待办后：1) 重建的行曾在布局激活前就被同步重画，按默认 100px 宽画、
+    # 标题被截短；2) 乐观摘掉一行后 sizeHint 要等下一轮才缩，窗口先空一截再跳；
+    # 3) 写回后的重读即使画面没变也整块重建，连点就"一直闪闪闪"。
+    saved_final = TODO_FILE.read_text(encoding="utf-8")
+    TODO_FILE.write_text("\n".join([
+        "- [ ] 统一记忆",
+        "- [ ] 车子保养，雨刮器，轮胎，刹车片，机油",
+        "- [ ] 天基服务器购买",
+        "- [ ] 转户口",
+        "- [ ] 后训练模型",
+        "- [ ] 第六条待办",
+        "",
+    ]), encoding="utf-8")
+    hub.read_events = fake_events
+    live = dw.DeskWidget(FakeCfg())
+    live.reload = lambda force=False: None
+    live.show()
+    live._on_loaded(dw._read_all(live.cfg))
+    live._reload_lists = lambda todo=True, favorites=True: dw.DeskWidget._reload_lists(
+        live, todo, favorites)
+    app.processEvents()
+    live._watch_timer.stop()             # 测试里别让 2 秒轮询掺进来
+
+    paints: list[tuple] = []
+    real_live_repaint = live.repaint
+    paint_count = [0]
+
+    def spy_live_repaint(*args, **kwargs):
+        paint_count[0] += 1
+        rows_now = [live.todo_section.rows.itemAt(i).widget()
+                    for i in range(live.todo_section.rows.count())]
+        rows_now = [r for r in rows_now
+                    if r is not None and getattr(r, "task_index", -1) >= 0]
+        paints.append(tuple((r.width(), r.title.width()) for r in rows_now))
+        return real_live_repaint(*args, **kwargs)
+
+    live.repaint = spy_live_repaint
+    render_count = [0]
+    real_live_render_todos = live._render_todos
+
+    def spy_render_todos(data):
+        render_count[0] += 1
+        return real_live_render_todos(data)
+
+    live._render_todos = spy_render_todos
+    content_w = live.todo_section.width()
+
+    live._render()
+    app.processEvents()
+    final_rows = [r for r in (live.todo_section.rows.itemAt(i).widget()
+                              for i in range(live.todo_section.rows.count()))
+                  if r is not None and getattr(r, "task_index", -1) >= 0]
+    final_widths = tuple((r.width(), r.title.width()) for r in final_rows)
+    check("重建后重画时待办行已是内容宽度（不是默认 100px）",
+          bool(paints) and bool(paints[-1])
+          and all(w == content_w for w, _ in paints[-1]),
+          f"rows={paints[-1][:2] if paints else None} section_w={content_w}")
+    check("重建后重画时行宽/标题宽度已与布局落定后一致",
+          bool(paints) and paints[-1] == final_widths,
+          f"paint={paints[-1][:2] if paints else None} final={final_widths[:2]}")
+
+    paint_count[0] = 0
+    render_count[0] = 0
+    paints.clear()
+    task_rows_now = [r for r in (live.todo_section.rows.itemAt(i).widget()
+                                 for i in range(live.todo_section.rows.count()))
+                     if r is not None and getattr(r, "task_index", -1) >= 0]
+    target = [r for r in task_rows_now if "后训练模型" in r.text][0]
+    height_before = live.height()
+    live._on_todo_toggled(target, True)
+    height_after = live.height()
+    check("勾选后窗口高度立刻收缩（不等同步/下一轮事件循环）",
+          height_after < height_before
+          and abs(height_after - live.sizeHint().height()) <= 1,
+          f"{height_before}->{height_after} hint={live.sizeHint().height()}")
+    rows_after_click = [r for r in (live.todo_section.rows.itemAt(i).widget()
+                                    for i in range(live.todo_section.rows.count()))
+                        if r is not None and getattr(r, "task_index", -1) >= 0]
+    check("勾选后其余待办行仍是内容宽度",
+          bool(rows_after_click) and all(r.width() == content_w for r in rows_after_click),
+          str([r.width() for r in rows_after_click][:3]))
+    after_click = (render_count[0], paint_count[0])
+
+    live._write_thread.join(10)
+    app.processEvents()                  # 触发 _on_write_result → 启动后台列表重读
+    wait_lists(live)
+    check("写回后重读的数据与屏上一致：不重建待办列表（只多一次摘要重绘）",
+          render_count[0] == after_click[0] and paint_count[0] <= after_click[1] + 1,
+          f"render={render_count[0]} repaint={paint_count[0]} (点击后 {after_click})")
+    check("写回同步后窗口尺寸不再跳动", live.height() == height_after,
+          f"{height_after} -> {live.height()}")
+    check("写回同步跳过后鲸鱼娘计数仍更新（不靠重建列表）",
+          live.whale_nest._open_todos == 5, str(live.whale_nest._open_todos))
+
+    # 真变了（别处勾掉另一条）仍要刷新，而且刷新后的行宽正确
+    raw = TODO_FILE.read_text(encoding="utf-8")
+    TODO_FILE.write_text(raw.replace("- [ ] 转户口", "- [x] 转户口"), encoding="utf-8")
+    live._check_list_changes()
+    wait_lists(live)
+    titles_after_sync = titles_todo(live)
+    check("别处真的改了待办仍会刷新", "转户口" not in titles_after_sync, str(titles_after_sync))
+    rows_after_sync = [r for r in (live.todo_section.rows.itemAt(i).widget()
+                                   for i in range(live.todo_section.rows.count()))
+                       if r is not None and getattr(r, "task_index", -1) >= 0]
+    check("真正变化引起的刷新后行宽仍正确",
+          bool(rows_after_sync) and all(r.width() == content_w for r in rows_after_sync),
+          str([r.width() for r in rows_after_sync][:3]))
+
+    live.repaint = real_live_repaint
+    live.hide()
+    TODO_FILE.write_text(saved_final, encoding="utf-8")
+    hub.read_events = real_read_events
+
+    # ------------------------- 11. agy 评审发现的边界（隐藏期数据 / 上限补位 / 最后一条）
+    saved_11 = TODO_FILE.read_text(encoding="utf-8")
+    hub.read_events = fake_events
+
+    def build_fresh(todo_text: str) -> "dw.DeskWidget":
+        TODO_FILE.write_text(todo_text, encoding="utf-8")
+        w = dw.DeskWidget(FakeCfg())
+        w.reload = lambda force=False: None
+        w.show()
+        w._on_loaded(dw._read_all(w.cfg))
+        w._reload_lists = lambda todo=True, favorites=True: dw.DeskWidget._reload_lists(
+            w, todo, favorites)
+        app.processEvents()
+        w._watch_timer.stop()
+        return w
+
+    def todo_rows(w) -> list:
+        return [r for r in (w.todo_section.rows.itemAt(i).widget()
+                            for i in range(w.todo_section.rows.count()))
+                if r is not None and getattr(r, "task_index", -1) >= 0]
+
+    # (a) 读取完成时窗口被隐藏（收起/点击外部）→ 数据只存不画；重新显示后的 reload
+    # 返回同一份数据时，之前会因为签名相同跳过 _render，界面永远停在「正在读取…」。
+    hunit = build_fresh("- [ ] 甲\n- [ ] 乙\n- [ ] 丙\n")
+    app.processEvents()
+    data_hidden = dw._read_all(hunit.cfg)
+    hunit.hide()
+    app.processEvents()
+    hunit._data = None
+    hunit._sig = None
+    hunit._rendered_sig = None
+    hunit._render_empty()
+    hunit._on_loaded(data_hidden)                 # 隐藏分支：只存数据、不渲染
+    app.processEvents()
+    hunit.show()
+    app.processEvents()
+    after_show_labels = labels_of(hunit.todo_section)
+    check("重新显示时 showEvent 立即补渲染（不等 reload 返回）",
+          not any("正在读取" in s for s in after_show_labels)
+          and any("甲" in s for s in after_show_labels), str(after_show_labels[:3]))
+    hunit._on_loaded(dw._read_all(hunit.cfg))     # showEvent→reload 返回同一份数据
+    app.processEvents()
+    hidden_labels = labels_of(hunit.todo_section)
+    check("隐藏期间加载的数据，重新显示后补渲染（不再卡「正在读取…」）",
+          not any("正在读取" in s for s in hidden_labels)
+          and any("甲" in s for s in hidden_labels), str(hidden_labels[:3]))
+    hunit.hide()
+
+    # (b) 超过 MAX_TODOS：乐观摘掉一行后，同步回来必须补位下一行并更新「还有 N 条」
+    many = build_fresh("\n".join(f"- [ ] 任务{i}" for i in range(1, 10)) + "\n")
+    check("9 条未完成时只显示 MAX_TODOS 行",
+          len(todo_rows(many)) == dw.MAX_TODOS, str(len(todo_rows(many))))
+    many_target = todo_rows(many)[0]
+    many_target_index = many_target.task_index
+    many._on_todo_toggled(many_target, True)
+    check("乐观勾选不提前改写 _data 里的任务状态",
+          many._data["todo"]["tasks"][many_target_index].get("done") is False)
+    many._write_thread.join(10)
+    app.processEvents()
+    wait_lists(many)
+    many_rows = todo_rows(many)
+    many_titles = [r.title.full_text() for r in many_rows]
+    many_labels = labels_of(many.todo_section)
+    check("超过上限时勾掉一条后，下一行补位且「还有」数量更新",
+          len(many_rows) == dw.MAX_TODOS and "任务8" in many_titles
+          and any("还有 1 条" in s for s in many_labels),
+          f"rows={len(many_rows)} last={many_titles[-2:]} "
+          f"more={[s for s in many_labels if '还有' in s]}")
+    many.hide()
+
+    # (c) 只剩最后一条：勾掉后同步回来必须显示「全部完成」，不能只留空白
+    last = build_fresh("- [ ] 只剩这一条\n")
+    only = todo_rows(last)[0]
+    last._on_todo_toggled(only, True)
+    last._write_thread.join(10)
+    app.processEvents()
+    wait_lists(last)
+    last_labels = labels_of(last.todo_section)
+    check("勾掉最后一条待办后同步完成显示「全部完成」",
+          any(s == "全部完成" for s in last_labels), str(last_labels[:3]))
+    last.hide()
+
+    # (d) 从未完整渲染过（隐藏期只存了数据）：列表重读不能把 _rendered_sig 冒充为已渲染，
+    # 否则之后的 _on_loaded 会因签名相同跳过 _render，日程区永远停在「正在读取…」。
+    guard = build_fresh("- [ ] 守\n- [ ] 望\n")
+    guard._rendered_sig = None
+    guard._on_lists_loaded({"todo": hub.read_todos(guard.cfg, limit=2000)})
+    check("未完整渲染前，列表重读不把 _rendered_sig 冒充为已渲染",
+          guard._rendered_sig is None, str(guard._rendered_sig))
+    guard._on_loaded(dw._read_all(guard.cfg))
+    app.processEvents()
+    guard_labels = labels_of(guard.todo_section)
+    check("随后全量重读仍会补渲染",
+          not any("正在读取" in s for s in guard_labels)
+          and any("守" in s for s in guard_labels), str(guard_labels[:3]))
+    guard.hide()
+
+    TODO_FILE.write_text(saved_11, encoding="utf-8")
+    hub.read_events = real_read_events
+
     print(f"\n{len(PASS)} 通过 / {len(FAIL)} 失败")
     if FAIL:
         print("失败项：" + "、".join(FAIL))
