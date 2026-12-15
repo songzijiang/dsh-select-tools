@@ -38,15 +38,41 @@ dsh 启动时插件把 Python 进程拉起来，退出时收掉；**没有自己
 
 ## 二、安装 / 卸载
 
-desktop profile 由 Electron 应用独占管理，命令行 `dsh plugin --profile desktop` 会被拒绝，
-必须用 dsh 内的插件管理器：
+**前置条件**：Windows 环境、Node.js 20+、Python 3（`pythonw` 在 `PATH` 中，或在 `cordis.patch.yml` 指定 `pythonPath`）。划词工具本体随包分发，需先安装 Python 依赖：
 
-```
-plugin_manager(action="install_bundle", target="link:<你放这个插件的目录>/dsh-select-tools")
+```powershell
+pip install PySide6 requests
+# 可选：如需划词「朗读」使用 Edge 在线语音（免 API Key）
+pip install edge-tts
 ```
 
-它会做两件事（缺一不可）：把包以 `link:` 加进 `~/.dsh/profiles/desktop/package.json` 的
-`dependencies`，并把 `dsh-select-tools` 加进 `dsh.profile.bundles`。
+**方式一：从 npm 安装（推荐）**
+
+- **桌面版（desktop profile）**：desktop profile 由 Electron 应用独占管理，命令行 `dsh plugin --profile desktop` 会被拒绝。可在 DSH 插件页直接安装 `dsh-select-tools`，或在 DSH 中通过插件管理器执行：
+
+  ```text
+  plugin_manager(action="install_bundle", target="dsh-select-tools")
+  ```
+
+- **非桌面 profile（命令行）**：
+
+  ```bash
+  dsh plugin --profile <name> add dsh-select-tools
+  ```
+
+如需指定版本，写成 `dsh-select-tools@<版本>` 即可。安装会同时做两件事（缺一不可）：把包加进目标 profile（如 `~/.dsh/profiles/desktop/package.json`）的 `dependencies`，并把 `dsh-select-tools` 加进 `dsh.profile.bundles`。安装完成后重启 DSH。
+
+**方式二：本地源码安装（开发调试）**
+
+```bash
+git clone https://github.com/songzijiang/dsh-select-tools.git
+```
+
+在 DSH 桌面版中执行（非桌面 profile 可用 `dsh plugin --profile <name> add link:<克隆目录的绝对路径>`）：
+
+```text
+plugin_manager(action="install_bundle", target="link:<克隆目录的绝对路径>")
+```
 
 装好后 profile 里能看到：
 
