@@ -11,8 +11,9 @@
    * 收藏：标题 + 正文（图片、表格、任务勾选、双链都渲染），图片按
      「笔记目录 → 收藏目录 → 存储根目录」找，与插件 host 半边的
      favorite.asset 同一套相对路径限制；
-   * 待办：**只列未完成的任务**（2026-11-23 用户要求：已完成的不显示），
-     右侧预览也把 `- [x] …` 行过滤掉；
+   * 待办：**只列未完成的任务**（2026-11-23 用户要求：已完成的不显示）。
+     2026-12-15 用户要求：左侧已经把任务渲染成清单了，右侧不用再渲染整份文件，
+     打开就直接是源码编辑态（可保存 / 取消）；
    * 日历：选中事件的详情（时间 / 日历 / 地点）。
 
 数据与 dsh 的「日历 · 待办 · 收藏」面板完全同源（同一个插件的两面），读写都在
@@ -336,7 +337,7 @@ class _Row(QWidget):
 
 
 class HubWindow(FloatingWindow):
-    """待办 / 日历 / 收藏：左边清单，右边直接渲染（只读）。"""
+    """待办 / 日历 / 收藏：左边清单；待办右栏直接编辑，日历 / 收藏右栏渲染预览。"""
 
     #: 用户点了「在 dsh 里打开」（交给 app 去聚焦 DSH 主窗口）
     open_dsh_requested = Signal()
@@ -618,7 +619,7 @@ class HubWindow(FloatingWindow):
         if not text:
             self.todo_input.setFocus()
             return
-        if not self._guard_editing():
+        if not self._guard_editing(render_preview=False):
             return
         try:
             result = hub.add_todo(self.cfg, text, position="top")
@@ -642,6 +643,11 @@ class HubWindow(FloatingWindow):
 
     def _on_toggle(self, row: _Row, done: bool) -> None:
         """点复选框：写回待办文件；失败就把界面状态滚回去。"""
+        if self._editing and self.editor.toPlainText() != self._edit_base_text:
+            # 右栏源码有未保存改动时先别写文件：一旦写下去保存会撞签名，改动反而没处落
+            self._show_error("还有未保存的修改：先点「保存」或「取消」")
+            row.set_checked(not done)
+            return
         try:
             hub.set_todo_done(self.cfg, row.task_index, done, expect=row.text)
         except Exception as exc:
@@ -657,14 +663,16 @@ class HubWindow(FloatingWindow):
     def _select(self, row: _Row) -> None:
         if row is self._selected_row:
             return
-        if not self._guard_editing():
+        if self._tab != "todo" and not self._guard_editing():
             return
         if self._selected_row is not None:
             self._selected_row.set_selected(False)
         self._selected_row = row
         row.set_selected(True)
         self._current_path = row.path
-        self._render_preview()
+        if self._tab != "todo":
+            # 待办右栏常驻编辑器（整份文件），点左边只移动高亮，不动右栏
+            self._render_preview()
 
     # ------------------------------------------------------------------ 编辑
     def _edit_target_path(self) -> tuple[str, str]:
@@ -691,14 +699,14 @@ class HubWindow(FloatingWindow):
             return
         self.edit_button.setVisible(self._can_edit())
 
-    def _guard_editing(self) -> bool:
+    def _guard_editing(self, *, render_preview: bool = True) -> bool:
         """正在编辑且内容有改动时，拦住切 tab / 换选中 / 重新载入（改动不能静默丢）。"""
         if not self._editing:
             return True
         if self.editor.toPlainText() != self._edit_base_text:
             self._show_error("还有未保存的修改：先点「保存」或「取消」")
             return False
-        self._exit_edit()
+        self._exit_edit(render_preview=render_preview)
         return True
 
     def _start_edit(self) -> None:
@@ -724,8 +732,8 @@ class HubWindow(FloatingWindow):
         self.preview_meta.setText(f"编辑中 · {Path(target).name} · 保存后写回文件")
         self.editor.setFocus()
 
-    def _exit_edit(self) -> None:
-        """退出编辑态（不管有没有保存），恢复预览。"""
+    def _exit_edit(self, *, render_preview: bool = True) -> None:
+        """退出编辑态（不管有没有保存）；默认同时恢复预览（重载前不用白渲染一次）。"""
         self._editing = False
         self._edit_kind = ""
         self._edit_target = ""
@@ -734,12 +742,19 @@ class HubWindow(FloatingWindow):
         self.preview_stack.setCurrentWidget(self.preview)
         self.save_button.hide()
         self.cancel_button.hide()
-        self._render_preview()
+        if render_preview:
+            self._render_preview()
+        else:
+            self._sync_edit_button()
 
     def _cancel_edit(self) -> None:
         was_dirty = self._editing and self.editor.toPlainText() != self._edit_base_text
-        self._exit_edit()
+        stay_editing = self._edit_kind == "todo" and self._tab == "todo"
+        self._exit_edit(render_preview=not stay_editing)
         self.banner.clear_message()
+        if stay_editing:
+            # 待办右栏没有预览态：取消 = 丢掉改动，重新读回文件后仍留在编辑器
+            self.reload()
         if was_dirty:
             self.banner.show_message("已放弃未保存的修改", "info")
 
@@ -757,14 +772,14 @@ class HubWindow(FloatingWindow):
         except Exception as exc:
             self._show_error(f"保存失败：{exc}")     # 保持编辑态，改动不丢
             return
-        self._exit_edit()
+        self._exit_edit(render_preview=(kind != "todo"))
         self.reload()
         self._report_write(result, "已保存")
 
     def set_tab(self, key: str) -> None:
         if key not in dict(TABS):
             return
-        if not self._guard_editing():
+        if not self._guard_editing(render_preview=False):
             return
         self._tab = key
         self.stack.setCurrentIndex([k for k, _ in TABS].index(key))
@@ -829,7 +844,7 @@ class HubWindow(FloatingWindow):
 
     # ------------------------------------------------------------------ 载入
     def reload(self, force: bool = False) -> None:
-        if not self._guard_editing():
+        if not self._guard_editing(render_preview=False):
             return
         if self._tab == "todo":
             self._load_todo()
@@ -893,8 +908,8 @@ class HubWindow(FloatingWindow):
                 f"{_backend_label(data.get('backend'))} · 未完成 {data['open']} · 已完成 {data['done']}")
         if not self.source_label.text():
             self.source_label.setText(_backend_label(data.get("backend")))
-        self._render_todo_preview(data)
-        # 待办页预览未完成清单，选中第一条只是为了有个高亮位置
+        self._show_todo_editor(data)
+        # 待办页右侧直接编辑整份文件，选中第一条只是为了有个高亮位置
         if self._rows["todo"] and self._rows["todo"][0].path:
             self._select(self._rows["todo"][0])
 
@@ -1166,7 +1181,22 @@ class HubWindow(FloatingWindow):
                                   strip_frontmatter=True, keep_scroll=keep_scroll)
         self._preview_sig = (path_text, stat.st_mtime_ns, stat.st_size)
 
+    def _show_todo_editor(self, data: dict | None) -> None:
+        """待办页右栏：打开即源码编辑态。
+
+        2026-12-15 用户要求：左侧已经把任务渲染成清单了，右侧不用再渲染整份文件，
+        直接显示可编辑状态即可。只有文件还不存在（没东西可改）时才退回预览区的提示。
+        """
+        self.preview_title.setText("任务清单")
+        path = Path(str((data or {}).get("file") or ""))
+        if not data or not data.get("exists") or not path.exists():
+            self._render_todo_preview(data)
+            return
+        self._start_edit()
+        self._sync_edit_button()
+
     def _render_todo_preview(self, data: dict | None, keep_scroll: bool = False) -> None:
+        self.preview_stack.setCurrentWidget(self.preview)
         self.preview_title.setText("任务清单")
         if not data:
             self.preview_meta.setText("")
@@ -1271,8 +1301,12 @@ class HubWindow(FloatingWindow):
 
     def _tick_live(self) -> None:
         """窗口开着时轮询：内容真的变了才重排，没变什么都不做（不闪）。"""
-        if not self.isVisible() or self._editing:
+        if not self.isVisible():
             return
+        if self._editing:
+            # 待办右栏常驻编辑态：没改动时继续跟随外部变化；有未保存内容就不动它
+            if self._tab != "todo" or self.editor.toPlainText() != self._edit_base_text:
+                return
         if self._tab == "calendar":
             return                              # 日历走网络，不自动轮询
         try:

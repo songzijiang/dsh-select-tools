@@ -167,12 +167,13 @@ def main() -> int:
     check("快速入口：勾掉后显示空状态",
           any("没有未完成的待办" in text for text in after_toggle),
           "、".join(after_toggle))
-    # 2026-11-23 第二批：右侧预览是整份文件，勾掉的那条仍在（渲染成 ■ 完成项），
-    # 只是左侧列表不再列它 —— 所以这里断言它还在、并且是完成态。
-    preview_after = window.preview.toPlainText()
-    check("快速入口：勾掉后预览里仍在（右侧看全部，完成项是 ■）",
-          "冒烟测试任务" in preview_after and "■" in preview_after,
-          preview_after[:60].replace("\n", " | "))
+    # 2026-12-15 用户要求：待办右栏不再渲染预览，直接是整份文件的源码编辑态，
+    # 所以勾掉的那条在右侧源码里仍是完成态，只是左侧列表不再列它。
+    editor_after = window.editor.toPlainText()
+    check("快速入口：勾掉后右栏编辑器仍显示整份源码（含完成项）",
+          window.preview_stack.currentWidget() is window.editor
+          and "- [x] 冒烟测试任务" in editor_after,
+          editor_after[:60].replace("\n", " | "))
 
     # 恢复 fixture，后面的行高/富文本检查继续用未完成任务
     todo_file.write_text("- [x] 已完成任务\n- [ ] 冒烟测试任务\n", encoding="utf-8")
@@ -194,16 +195,16 @@ def main() -> int:
                 squashed.append(f"{label.text()[:6]}:{label.height()}<{label.sizeHint().height()}")
     check("快速入口：标题文字高度够（不被压扁）", not squashed, "、".join(squashed[:3]))
 
-    # 预览区（2026-11-23 用户要求：不要「打开文件」，直接在窗口里渲染）
+    # 右栏（2026-12-15 用户要求：左侧已渲染任务，待办右栏直接显示可编辑状态）
     check("快速入口：没有「打开文件」按钮（不再外部打开）", not hasattr(window, "open_button"))
-    todo_preview = window.preview.toPlainText()
-    # 2026-11-23 第二批用户要求：左侧列表只列未完成，右侧预览要显示**整份文件**
-    check("快速入口：待办预览显示整份文件（含已完成）",
-          "冒烟测试任务" in todo_preview and "已完成任务" in todo_preview,
-          todo_preview[:60].replace("\n", " | "))
-    check("快速入口：待办预览是阅读模式（未完成 □ / 已完成 ■，不露 [ ]）",
-          "□" in todo_preview and "■" in todo_preview and "[ ]" not in todo_preview,
-          todo_preview[:60].replace("\n", " | "))
+    todo_source = window.editor.toPlainText()
+    check("快速入口：待办右栏打开就是编辑态（不再渲染预览）",
+          window._editing and window.preview_stack.currentWidget() is window.editor
+          and not window.edit_button.isVisible(),
+          f"editing={window._editing}")
+    check("快速入口：待办编辑器显示整份源码（含已完成项）",
+          "- [ ] 冒烟测试任务" in todo_source and "- [x] 已完成任务" in todo_source,
+          todo_source[:60].replace("\n", " | "))
 
     # 行内 Markdown / Obsidian 语法必须渲染成富文本，不能把源码露出来
     # （2026-11-23 用户反馈：「没有渲染 md」，待办行里的 📅 日期是原样文本）
