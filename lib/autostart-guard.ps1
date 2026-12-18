@@ -13,8 +13,10 @@
 #
 # 行为（开机执行）：
 #   1. 读影子文件 autostart.json：enabled != true → 静默退出（也不动 Run 项）；
-#   2. 判定插件是否启用：权威是 profiles\desktop\cordis.yml（DSH 合并后的已解析产物，
-#      条目里有显式 disabled 布尔），次级对照 .dsh-market\state.json 的 disabled 数组；
+#   2. 判定插件是否启用：新版 DSH（0.3+）的 cordis.yml 恒为空根 []，在册看
+#      profiles\desktop\package.json 的 dsh.profile.bundles 是否含插件；旧版仍看
+#      cordis.yml 里 `- id: <插件>` 条目（有 disabled 布尔）。次级对照 .dsh-market\state.json；
+#      禁用标记还可来自 profile 的 cordis.patch.yml（dshmarket 把开关写这里）；
 #   3. **明确读到禁用标记** → 静默退出并顺手删掉自己的 Run 项（自清理，避免孤儿登记）；
 #      文件读不到 / 条目找不到 / JSON 解析失败（**不确定**）→ 静默退出但保留 Run 项，
 #      因为"配置暂时读不到"不等于"用户关掉了自启"，误删登记是不可逆的；
@@ -37,6 +39,7 @@ $runKey = '__RUN_KEY__'
 # ---------------------------------------------------------------------------
 
 $cordisYml = Join-Path $dshHome 'profiles\desktop\cordis.yml'
+$manifestFile = Join-Path $dshHome 'profiles\desktop\package.json'
 $patchYml = Join-Path $dshHome 'profiles\desktop\cordis.patch.yml'
 $marketState = Join-Path $dshHome 'profiles\desktop\.dsh-market\state.json'
 $resultFile = $env:DSH_SELECT_AUTOSTART_GUARD_LOG
@@ -47,9 +50,12 @@ function Test-YamlEntryDisabled {
         [string]$EntryId
     )
     $headPattern = '^([ \t]*)-\s+id:\s*["'']?' + [regex]::Escape($EntryId) + '["'']?\s*(?:#.*)?$'
+    $found = $false
+    $disabled = $false
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         $m = [regex]::Match($Lines[$i], $headPattern)
         if (-not $m.Success) { continue }
+        $found = $true
         $baseIndent = $m.Groups[1].Value.Length
         $propIndent = -1
         for ($j = $i + 1; $j -lt $Lines.Count; $j++) {
@@ -59,13 +65,14 @@ function Test-YamlEntryDisabled {
             $indent = $line.Length - $line.TrimStart().Length
             if ($indent -le $baseIndent) { break }
             if ($propIndent -eq -1) { $propIndent = $indent }
-            if ($indent -eq $propIndent -and $trimmed -match '^disabled:\s*true(?:\s*#.*)?$') {
-                return @{ found = $true; disabled = $true }
+            if ($indent -eq $propIndent) {
+                if ($trimmed -match '^disabled:\s*true(?:\s*#.*)?$') { $disabled = $true }
+                elseif ($trimmed -match '^disabled:\s*false(?:\s*#.*)?$') { $disabled = $false }
             }
         }
-        return @{ found = $true; disabled = $false }
     }
-    return @{ found = $false; disabled = $false }
+    # 同名条目按文件顺序组合，后面带 disabled 的覆盖前面的；没带 disabled 的不改变结论
+    return @{ found = $found; disabled = $disabled }
 }
 
 function Write-GuardResult {
@@ -119,28 +126,47 @@ try {
         exit 0
     }
 
-    # 2) cordis.yml（权威）：匹配 `- id: <插件>` 条目块里的 disabled 布尔（支持缩进与完整块边界）
+    # 2) cordis.yml（旧版 DSH 名册；新版恒为空根 []）：匹配 `- id: <插件>` 条目块里的 disabled
     $found = $false
-    $cordisReadable = $false
     $cordisDisabled = $false
     if (Test-Path -LiteralPath $cordisYml) {
         try {
             $lines = @(Get-Content -LiteralPath $cordisYml -Encoding UTF8 -ErrorAction Stop)
-            $cordisReadable = $true
             $scan = Test-YamlEntryDisabled -Lines $lines -EntryId $pluginId
             $found = [bool]$scan.found
             $cordisDisabled = [bool]$scan.disabled
-        } catch { $cordisReadable = $false }
+        } catch { $found = $false; $cordisDisabled = $false }
     }
 
-    # 2b) cordis.patch.yml（额外线索：显式 disabled: true）
+    # 2a) 新版 DSH 的在册清单：profile package.json 的 dsh.profile.bundles
+    #     （本插件的 bundle 名与条目 id 相同；cordis.yml 在新版只是空根 []）
+    $bundleListed = $false
+    if (Test-Path -LiteralPath $manifestFile) {
+        try {
+            $manifest = (Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $manifest -and $null -ne $manifest.dsh -and $null -ne $manifest.dsh.profile) {
+                $profileNode = $manifest.dsh.profile
+                if ((@($profileNode.PSObject.Properties.Name) -contains 'bundles') -and ($profileNode.bundles -is [System.Array])) {
+                    foreach ($one in @($profileNode.bundles)) {
+                        $name = ([string]$one).Trim()
+                        if ([string]::IsNullOrEmpty($name)) { continue }
+                        $leaf = @($name -split '[\\/]')[-1]
+                        if ($name -eq $pluginId -or $leaf -eq $pluginId) { $bundleListed = $true; break }
+                    }
+                }
+            }
+        } catch { $bundleListed = $false }
+    }
+
+    # 2b) cordis.patch.yml（禁用主来源：显式 disabled: true|false）；存在但读不了 → 不确定
     $patchDisabled = $false
+    $patchUnknown = $false
     if (Test-Path -LiteralPath $patchYml) {
         try {
             $patchLines = @(Get-Content -LiteralPath $patchYml -Encoding UTF8 -ErrorAction Stop)
             $patchScan = Test-YamlEntryDisabled -Lines $patchLines -EntryId $pluginId
             $patchDisabled = [bool]$patchScan.disabled
-        } catch { $patchDisabled = $false }
+        } catch { $patchDisabled = $false; $patchUnknown = $true }
     }
 
     # 3) market state.json（次级对照）
@@ -148,9 +174,10 @@ try {
     $marketUnknown = $false
     if (Test-Path -LiteralPath $marketState) {
         try {
-            $doc = (Get-Content -LiteralPath $marketState -Raw -Encoding UTF8 -ErrorAction Stop) | ConvertFrom-Json
+            $doc = (Get-Content -LiteralPath $marketState -Raw -Encoding UTF8 -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $doc) { throw 'market state is empty' }
             foreach ($one in @($doc.disabled)) {
-                $name = [string]$one
+                $name = ([string]$one).Trim()
                 if ([string]::IsNullOrEmpty($name)) { continue }
                 $leaf = @($name -split '[\\/]')[-1]
                 if ($name -eq $pluginId -or $leaf -eq $pluginId) { $marketExplicit = $true; break }
@@ -164,7 +191,8 @@ try {
         Write-GuardResult 'disabled' $true $false '插件在 DSH 中已被禁用：跳过启动并删除自启登记' '' $deleteExit
         exit 0
     }
-    if ((-not $cordisReadable) -or (-not $found) -or $marketUnknown) {
+    # 在册 = 旧版 cordis.yml 找到条目 **或** 新版 bundles 清单列出了它
+    if (((-not $found) -and (-not $bundleListed)) -or $marketUnknown -or $patchUnknown) {
         Write-GuardResult 'unknown' $false $false '无法确认插件启用状态：跳过启动，保留自启登记' ''
         exit 0
     }

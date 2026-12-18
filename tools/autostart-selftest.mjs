@@ -35,6 +35,8 @@ const launchedLog = join(sandbox, 'launched.log')
 const guardResultFile = join(sandbox, 'guard-result.json')
 const profileDir = join(sandbox, 'profiles', 'desktop')
 const cordisYml = join(profileDir, 'cordis.yml')
+const manifestFile = join(profileDir, 'package.json')
+const patchYml = join(profileDir, 'cordis.patch.yml')
 const marketState = join(profileDir, '.dsh-market', 'state.json')
 
 // 先隔离环境，再 import 被测模块（ESM 的静态 import 会被提升到模块体之前，所以用动态 import）
@@ -221,6 +223,22 @@ const setCordis = (disabled) => {
     '    enabled: true',
     '',
   ].join('\n'), 'utf8')
+}
+
+/** 新版 DSH（0.3+）：cordis.yml 恒为空根 `[]`，在册清单在 package.json 的 dsh.profile.bundles。 */
+const setCordisEmptyRoot = () => {
+  mkdirSync(profileDir, { recursive: true })
+  writeFileSync(cordisYml, '# dsh profile root — empty entry list; composed from bundles + patch layers\n[]\n', 'utf8')
+}
+
+/** 写 profile manifest（只放与判定相关的 dsh.profile.bundles）。 */
+const setManifest = (bundles) => {
+  mkdirSync(profileDir, { recursive: true })
+  writeFileSync(manifestFile, `${JSON.stringify({
+    name: 'dsh-profile-desktop',
+    private: true,
+    dsh: { profile: { bundles, patchReload: 'live' } },
+  }, null, 2)}\n`, 'utf8')
 }
 
 const setMarket = (disabledList) => {
@@ -460,13 +478,13 @@ try {
     }
   }
 
-  console.log('6b) 守卫：影子文件里的 exe 不存在 → verdict=enabled 但 started=false（不许谎报已启动）')
+  console.log('6b) 守卫：渲染时的 exe 不存在 → verdict=enabled 但 started=false（不许谎报已启动）')
   {
     const missing = join(sandbox, 'not-exists-dsh.exe')
     process.env.DSH_SELECT_AUTOSTART_EXE = missing
     setCordis(false)
     setMarket([])
-    autostart.writeState(true) // 让影子文件记住这个不存在的 exe
+    applyAutostart(true) // 重渲染守卫脚本（exe 以渲染时注入的为准）并更新影子文件
     rmSync(launchedLog, { force: true })
     const { result } = runGuard()
     check('守卫判定 enabled', result?.verdict === 'enabled', JSON.stringify(result))
@@ -480,6 +498,7 @@ try {
   console.log('7) 守卫：不确定（无 cordis.yml / 无 state.json）→ 不启动但保留 Run 项')
   {
     rmSync(cordisYml, { force: true })
+    rmSync(manifestFile, { force: true })
     rmSync(marketState, { force: true })
     applyAutostart(true)
     check('前置：Run 项已登记', currentRunExists() === true)
@@ -493,6 +512,7 @@ try {
   console.log('8) 守卫：market 文件坏了（存在但解析失败）→ 不启动且不删 Run 项')
   {
     rmSync(cordisYml, { force: true })
+    rmSync(manifestFile, { force: true })
     writeFileSync(marketState, '{ not json', 'utf8')
     applyAutostart(true)
     rmSync(launchedLog, { force: true })
@@ -546,8 +566,181 @@ try {
       described.arg === 'on' && described.registered === true, JSON.stringify(described))
   }
 
+  console.log('12) 新版 DSH（cordis.yml 为空根 [] + bundles 含插件）→ 判定为启用')
+  {
+    setCordisEmptyRoot()
+    setManifest(['@deepseek-ai/dsh-base', 'dsh-select-tools'])
+    setMarket([])
+    const missing = join(sandbox, 'not-exists-dsh-new-format.exe')
+    process.env.DSH_SELECT_AUTOSTART_EXE = missing
+    applyAutostart(true)
+    const pe = autostart.pluginEnabled()
+    check('pluginEnabled=true（bundle.listed=true）', pe.enabled === true && pe.bundle.readable === true
+      && pe.bundle.listed === true && pe.uncertain === false, pe.details.join(' | '))
+    check('statusMessage 报插件已启用', autostart.statusMessage(regOptions).includes('插件状态：已启用'),
+      autostart.statusMessage(regOptions))
+    rmSync(launchedLog, { force: true })
+    const { result } = runGuard()
+    check('守卫判定 enabled（新版清单）且走到启动步骤',
+      result?.verdict === 'enabled' && result?.started === false && result?.exe === missing, JSON.stringify(result))
+    check('没有启动假 exe', !existsSync(launchedLog))
+    process.env.DSH_SELECT_AUTOSTART_EXE = fakeExe
+    applyAutostart(true)
+  }
+
+  console.log('13) 新版 DSH：bundles 在册但 profile patch 显式禁用 → disabled 且不启动')
+  {
+    setCordisEmptyRoot()
+    setManifest(['dsh-select-tools'])
+    setMarket([])
+    writeFileSync(patchYml, ['# 自测临时补丁层', '- id: dsh-select-tools', '  disabled: true', ''].join('\n'), 'utf8')
+    const pe = autostart.pluginEnabled()
+    check('pluginEnabled=false 且 explicitDisabled=true', pe.enabled === false && pe.explicitDisabled === true,
+      pe.details.join(' | '))
+    applyAutostart(true)
+    rmSync(launchedLog, { force: true })
+    const { result } = runGuard()
+    check('守卫判定 disabled + explicitDisabled',
+      result?.verdict === 'disabled' && result?.explicitDisabled === true, JSON.stringify(result))
+    check('没有启动假 exe', !existsSync(launchedLog))
+    check('守卫同样发起了 self-clean',
+      typeof result?.runItemDeleteExit === 'number' && result.runItemDeleteExit >= 0, JSON.stringify(result))
+    if (registryWritable) {
+      check('守卫已自清理 Run 项（新版禁用）', currentRunExists() === false)
+      check('自清理退出码 0（新版禁用）', result?.runItemDeleteExit === 0, JSON.stringify(result))
+    } else {
+      skip('新版禁用分支对真实 Run 项的自清理效果', '同上：沙箱禁止写 HKCU')
+    }
+    rmSync(patchYml, { force: true })
+  }
+
+  console.log('14) 新版 DSH：cordis.yml 空根且 bundles 不含插件 → unknown（不启动、保留登记）')
+  {
+    setCordisEmptyRoot()
+    setManifest(['@deepseek-ai/dsh-base'])
+    setMarket([])
+    const pe = autostart.pluginEnabled()
+    check('pluginEnabled=false 且 uncertain=true', pe.enabled === false && pe.uncertain === true
+      && pe.explicitDisabled === false, pe.details.join(' | '))
+    applyAutostart(true)
+    rmSync(launchedLog, { force: true })
+    const { result } = runGuard()
+    check('守卫判定 unknown', result?.verdict === 'unknown', JSON.stringify(result))
+    check('没有启动假 exe', !existsSync(launchedLog))
+    check('Run 项被保留', currentRunExists() === true)
+  }
+
+  console.log('15) 新版 DSH：cordis.patch.yml 同名条目按顺序覆盖（last wins）')
+  {
+    setCordisEmptyRoot()
+    setManifest(['dsh-select-tools'])
+    setMarket([])
+    // 先有配置块（无 disabled），后有 disabled: true → 禁用
+    writeFileSync(patchYml, [
+      '- id: dsh-select-tools',
+      '  config:',
+      '    enabled: true',
+      '- id: other-plugin',
+      '  disabled: true',
+      '- id: dsh-select-tools',
+      '  disabled: true',
+      '',
+    ].join('\n'), 'utf8')
+    const peTrue = autostart.pluginEnabled()
+    check('前块无 disabled、后块 disabled:true → explicitDisabled=true',
+      peTrue.enabled === false && peTrue.explicitDisabled === true && peTrue.patch.disabled === true,
+      peTrue.details.join(' | '))
+    applyAutostart(true)
+    rmSync(launchedLog, { force: true })
+    const disabledRun = runGuard()
+    check('守卫判定 disabled（后一条 disabled:true 覆盖）',
+      disabledRun.result?.verdict === 'disabled' && disabledRun.result?.explicitDisabled === true,
+      JSON.stringify(disabledRun.result))
+    check('没有启动假 exe', !existsSync(launchedLog))
+
+    // 先 disabled: true，后有 disabled: false → 恢复启用
+    writeFileSync(patchYml, [
+      '- id: dsh-select-tools',
+      '  disabled: true',
+      '- id: other-plugin',
+      '  disabled: false',
+      '- id: dsh-select-tools',
+      '  disabled: false',
+      '',
+    ].join('\n'), 'utf8')
+    const peFalse = autostart.pluginEnabled()
+    check('前块 disabled:true、后块 disabled:false → explicitDisabled=false',
+      peFalse.enabled === true && peFalse.explicitDisabled === false && peFalse.patch.disabled === false,
+      peFalse.details.join(' | '))
+    const missing = join(sandbox, 'not-exists-dsh-patch-override.exe')
+    process.env.DSH_SELECT_AUTOSTART_EXE = missing
+    applyAutostart(true)
+    rmSync(launchedLog, { force: true })
+    const enabledRun = runGuard()
+    check('守卫判定 enabled（后一条 disabled:false 覆盖）',
+      enabledRun.result?.verdict === 'enabled' && enabledRun.result?.started === false
+      && enabledRun.result?.exe === missing, JSON.stringify(enabledRun.result))
+    check('没有启动假 exe', !existsSync(launchedLog))
+    process.env.DSH_SELECT_AUTOSTART_EXE = fakeExe
+    rmSync(patchYml, { force: true })
+    applyAutostart(true)
+  }
+
+  console.log('16) 新版 DSH：bundles 在册但 market 状态损坏 → unknown（不启动、保留登记）')
+  {
+    setCordisEmptyRoot()
+    setManifest(['dsh-select-tools'])
+    mkdirSync(join(profileDir, '.dsh-market'), { recursive: true })
+    writeFileSync(marketState, '{ not json', 'utf8')
+    const pe = autostart.pluginEnabled()
+    check('pluginEnabled=false 且 uncertain=true（market 未知拦住）',
+      pe.enabled === false && pe.uncertain === true && pe.market.unknown === true, pe.details.join(' | '))
+    applyAutostart(true)
+    rmSync(launchedLog, { force: true })
+    const { result } = runGuard()
+    check('守卫判定 unknown', result?.verdict === 'unknown', JSON.stringify(result))
+    check('没有启动假 exe', !existsSync(launchedLog))
+    check('Run 项被保留', currentRunExists() === true)
+  }
+
+  console.log('17) 新版 DSH：bundles 非数组 / manifest 损坏 → 不当作在册；末段名 + 空白可匹配')
+  {
+    setCordisEmptyRoot()
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(manifestFile, JSON.stringify({ dsh: { profile: { bundles: 'dsh-select-tools' } } }), 'utf8')
+    setMarket([])
+    let pe = autostart.pluginEnabled()
+    check('bundles 为字符串 → bundle.listed=false，enabled=false 且 uncertain=true',
+      pe.bundle.listed === false && pe.enabled === false && pe.uncertain === true, pe.details.join(' | '))
+    applyAutostart(true)
+    let run = runGuard()
+    check('守卫判定 unknown（不把字符串当数组）', run.result?.verdict === 'unknown', JSON.stringify(run.result))
+
+    writeFileSync(manifestFile, '{ bad json', 'utf8')
+    pe = autostart.pluginEnabled()
+    check('manifest 损坏 → bundle.readable=false，enabled=false 且 uncertain=true',
+      pe.bundle.readable === false && pe.enabled === false && pe.uncertain === true, pe.details.join(' | '))
+    applyAutostart(true)
+    run = runGuard()
+    check('守卫判定 unknown（manifest 损坏）', run.result?.verdict === 'unknown', JSON.stringify(run.result))
+
+    writeFileSync(manifestFile, JSON.stringify({ dsh: { profile: { bundles: ['  @scope/dsh-select-tools  '] } } }), 'utf8')
+    pe = autostart.pluginEnabled()
+    check('bundles 带 scope 与空白 → 按末段名匹配，listed=true',
+      pe.bundle.listed === true && pe.enabled === true, pe.details.join(' | '))
+    const missing = join(sandbox, 'not-exists-dsh-scoped-bundle.exe')
+    process.env.DSH_SELECT_AUTOSTART_EXE = missing
+    applyAutostart(true)
+    run = runGuard()
+    check('守卫判定 enabled（带 scope/空白的 bundle 名）',
+      run.result?.verdict === 'enabled' && run.result?.started === false && run.result?.exe === missing,
+      JSON.stringify(run.result))
+    process.env.DSH_SELECT_AUTOSTART_EXE = fakeExe
+    applyAutostart(true)
+  }
+
   if (!registryWritable) {
-    console.log('12) 环境限制')
+    console.log('18) 环境限制')
     skip('真实 HKCU Run 项写入 / 自清理 / 值一致性（真实注册表）',
       '本会话沙箱禁止写 HKCU（reg add 返回 Access is denied）；已用内存替身覆盖同一代码路径，请在非沙箱环境补跑一次')
   }
