@@ -149,7 +149,7 @@ Python 侧优先采用它 —— 否则插件写的命令与 Python 轮询的目
   同义词 + 辨析 + 例句，并自动收录进**单词本**（`<工作空间>/wordbook.json`，**按词典原形收录**：
   running / runs / ran 都归到 run，同词累加查询次数、另记选中形式）；设置 → 单词本里可导出
   按次数排序的背诵用 Markdown。
-* **截图增强**（2026-12-21，0.9.1）：默认截图快捷键改为 **F1**（可单独按；设置页仍可改，
+* **截图增强**（2026-12-21，0.9.2）：默认截图快捷键改为 **F1**（可单独按；设置页仍可改，
   旧配置里仍是旧默认 `ctrl+alt+z` 的会一次性迁移为 F1，用户自定义的其它快捷键不变）。
   **选好区域（拖动 / 单击窗口 / `Ctrl+A` 全屏）后不弹任何窗口**：整屏保持冻结，选区直接变成
   标注画布，类 Snipaste 的操作方式 —— 两行工具栏贴在选区下方（下方放不下翻到上方；上下都放不下
@@ -163,6 +163,10 @@ Python 侧优先采用它 —— 否则插件写的命令与 Python 轮询的目
   - **导出与关闭**：`Ctrl+C` / `Enter` 或在画面上**双击** = 复制带标注的图并关闭；`Ctrl+S` 保存；
     `Esc` 或「关闭」放弃本次截图。在选区外单击不丢标注，拖出新区域则重新框选。点「复制 / 翻译 /
     取字 / 记录 / 发给 DSH / 保存 / 钉在桌面」都会先把未回车的文字一起合成进图片。
+  - **自动复制**（0.9.2）：选区一确认（拖动松手 / 单击窗口 / `Ctrl+A`）就自动把选区**原图**写进
+    剪贴板，不用再点「复制」；浮层与两行工具栏保持不变。之后标注并点「复制」/ `Ctrl+C` / `Enter` /
+    双击画面，会用带标注的合成图更新剪贴板。`config.json` 的 `screenshot_auto_copy` 默认 `true`，
+    改成 `false` 可关闭自动复制。
   - **F1 始终有反应**：内联标注时再按 `F1`，先取消当前标注（未保存的作废），等旧浮层消失后重新
     进入截图；不会把旧遮罩截进新底图。
   - **钉在桌面**：默认**钉在原位**——贴图窗口沿用原选区的屏幕位置和大小，不居中、不重排。
@@ -404,12 +408,12 @@ python tools\settings_layout_test.py  # 设置页布局
 python tools\functional_test.py       # 工具栏/动作链路/面板/记录/截图/设置
 python tools\screenshot_double_click_test.py # 旧内联操作条模式回归（auto_edit=False，56 项）
 python tools\window_picker_test.py    # 截图悬停识别窗口 / 单击选窗 / 拖动 / 选完直接内联标注（31 项）
-python tools\screenshot_inline_toolbar_test.py # 内联两行工具栏：布局/焦点/高DPI/标注/导出/原位贴图/GIF（82 项）
+python tools\screenshot_inline_toolbar_test.py # 内联两行工具栏：布局/焦点/高DPI/标注/导出/原位贴图/GIF（84 项）
 python tools\screenshot_editor_test.py # 旧独立标注编辑器：图形/文字/马赛克/撤销重做/双击复制/导出（65 项，兼容保留）
 python tools\pin_window_test.py       # 桌面贴图：拖动/等比缩放/关闭/重启恢复（36 项）
 python tools\gif_recorder_test.py     # 选区 GIF 录制与 Pillow 编码（38 项）
 python tools\screenshot_hotkey_test.py # 默认 F1 / 旧默认迁移 / 无修饰功能键（39 项）
-python tools\screenshot_features_integration_test.py # 截图功能接线：内联标注、F1 重开、原位贴图、GIF 区域（42 项）
+python tools\screenshot_features_integration_test.py # 截图功能接线：内联标注、F1 重开、原位贴图、GIF 区域（46 项）
 python tools\ipc_test.py              # 文件通道协议 + 与 lib/ipc.js 的命令字双向比对
 python tools\chat_test.py             # 十个按钮 + 联系大肥鱼 + 球右键「刷新 DSH 界面」
 python tools\quit_stability_test.py   # 退出路径栈溢出回归

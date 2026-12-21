@@ -236,6 +236,8 @@ def main() -> int:
 
     # ---- B1. 直接进入内联编辑：不新建顶层窗口、不清底图
     overlay, captured, cancelled, gifs = make_overlay()
+    started: list = []
+    overlay.edit_started.connect(lambda pix: started.append(pix.copy()))
     before_top = set(QApplication.topLevelWidgets())
     entered = overlay._enter_edit()
     app.processEvents()
@@ -245,6 +247,13 @@ def main() -> int:
           entered and overlay.is_editing and overlay.isVisible() and not captured)
     check("没有新建任何顶层窗口", after_top == before_top,
           str([type(w).__name__ for w in (after_top - before_top)]))
+    check("进入内联标注时发出 edit_started，携带裁好的原图（供 app 自动复制）",
+          len(started) == 1 and started[0].width() == overlay._selection.width()
+          and started[0].height() == overlay._selection.height()
+          and started[0].toImage().pixelColor(5, 5).name() == "#20303f",
+          str([(p.width(), p.height()) for p in started]))
+    overlay._enter_edit()
+    check("已在编辑态时重复 _enter_edit 不重复发 edit_started", len(started) == 1)
     check("画布与工具栏都是浮层的子控件（不是独立窗口）",
           canvas is not None and toolbar is not None and canvas.parent() is overlay
           and toolbar.parent() is overlay and not canvas.isWindow() and not toolbar.isWindow())

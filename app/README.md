@@ -222,7 +222,8 @@ Markdown 上色用的是可嵌入的 HTML `<span>`（GitHub/多数编辑器支�
    选中任意区域时显示实时像素尺寸，四角高亮。也可以按 **`Ctrl+A`** 直接选中整屏并进入编辑；
    移动鼠标后按 **`C`** 复制光标所在像素的十六进制色值（如 `#20303F`），光标旁会短暂显示提示
 3. 选好区域（拖动松手 / 单击悬停窗口 / `Ctrl+A`）后，**不弹任何窗口**：截图浮层继续显示，选区直接成为
-   内联标注画布（0.9.1 默认 `auto_edit=True`，类 Snipaste 的操作方式）。旧的自绘混合操作条代码
+   内联标注画布（0.9.1 默认 `auto_edit=True`，类 Snipaste 的操作方式），并立即把选区原图自动复制到
+   剪贴板（0.9.2，`screenshot_auto_copy` 默认开）。旧的自绘混合操作条代码
    仅保留给旧回归 / `ui_snapshot` 预览（`ScreenshotOverlay(auto_edit=False)`），不是生产行为。
 4. 在截图浮层按 `Esc` 或右键取消；内联标注时按 `Esc` 或「关闭」放弃本次标注，`Enter` / `Ctrl+C`
    复制并关闭。在 dsh 里执行 `/select-tools screenshot` 同样可直接进入截图。
@@ -234,7 +235,7 @@ Markdown 上色用的是可嵌入的 HTML `<span>`（GitHub/多数编辑器支�
 始终完整可见。窄屏时撤销 / 输出动作会补位到第一行（仍两行），极窄才再折行。两行分工：
 
 - **第一行「截图划词」**：截图翻译（主按钮）、仅取文字、记录、发给 DSH（对带标注的合成图执行）。
-- **第二行「截图操作」**：文字、矩形、椭圆、箭头、画笔、荧光笔（半透明宽笔）、马赛克（对当前已合成
+- **第二行「截图操作」**：矩形、椭圆、箭头、画笔、荧光笔（半透明宽笔）、文字、马赛克（对当前已合成
   画面做像素化遮挡）、序号（单击自动递增 1、2、3…；撤销一个序号后再点会接上当前最大编号）；
   7 色板（红 / 橙 / 黄 / 绿 / 蓝 / 白 / 黑）+ 线宽 1–24（文字字号、马赛克块随线宽变化）；
   撤销 / 重做；钉在桌面、录制 GIF、保存 PNG、复制、关闭。
@@ -245,6 +246,9 @@ Markdown 上色用的是可嵌入的 HTML `<span>`（GitHub/多数编辑器支�
   未回车的文字在点「复制 / 翻译 / 取字 / 记录 / 发给 DSH / 保存 / 钉在桌面」时会先自动提交。
   所有按钮与线宽输入框都是 `NoFocus`，不会抢走画布键盘焦点；线宽用上下箭头调节。
 - **选区外**：单击不丢已有标注；从选区外**拖出**新区域才重新框选（旧标注随之作废）。
+- **自动复制（0.9.2）**：选区确认后先自动把**原图**写进剪贴板（不弹 toast，不关闭浮层）；
+  之后标注并点「复制」/ `Ctrl+C` / `Enter` / 双击画面时，用带标注的合成图更新剪贴板。
+  `config.json` 的 `screenshot_auto_copy` 默认 `true`，改成 `false` 可关闭自动复制。
 - **F1 始终有反应**：内联标注时再按 `F1`，取消当前标注（未保存的作废）并重新进入截图（等旧浮层消失后再抓屏，
   不会把旧遮罩截进新底图）。
 - **高 DPI**：画布几何严格贴合浮层逻辑选区，底图保留物理像素；坐标按双轴映射，125% / 150% 下不出现
@@ -999,13 +1003,13 @@ python tools\record_ui_test.py    # 「记录」按钮（划词+截图）/ 结�
 python tools\format_edit_test.py  # LaTeX/MD 格式编辑：悬停菜单 + toggle 替换（13 项）
 python tools\replace_result_test.py # 润色结果「替换原文」：剪贴板 + 切原窗口 + Ctrl+V（8 项）
 python tools\toolbar_width_test.py # 工具栏不裁字（**必须在真实屏跑**，别设 QT_QPA_PLATFORM）（19 项）
-python tools\screenshot_inline_toolbar_test.py # 内联两行工具栏：布局/焦点/高DPI/标注/导出/原位置贴图/GIF（82 项）
+python tools\screenshot_inline_toolbar_test.py # 内联两行工具栏：布局/焦点/高DPI/标注/导出/原位置贴图/GIF（84 项）
 python tools\screenshot_editor_test.py # 旧独立标注编辑器（兼容保留）：图形/文字/马赛克/撤销重做/双击复制/导出（65 项）
 python tools\window_picker_test.py    # 截图悬停识别窗口 / 单击选窗 / 拖动 / 选完直接进内联标注（31 项）
 python tools\pin_window_test.py       # 桌面贴图：拖动/等比缩放/关闭/重启恢复/损坏跳过（36 项）
 python tools\gif_recorder_test.py     # GIF 录制：暂停继续/编码/取消/自动结束/失败（38 项）
 python tools\screenshot_hotkey_test.py # 默认 F1 / 旧默认迁移 / 无修饰功能键匹配（39 项）
-python tools\screenshot_features_integration_test.py # 截图功能接线：内联标注、F1 重开、原位贴图、GIF 区域（42 项）
+python tools\screenshot_features_integration_test.py # 截图功能接线：内联标注、F1 重开、原位贴图、GIF 区域（46 项）
 ```
 
 ### 专项回归（改到对应模块时跑）

@@ -59,6 +59,7 @@ def main() -> int:
 
     app = QApplication.instance() or QApplication(sys.argv)
     from src.app import SelectionToolsApp
+    from src.clipboard_snapshot import clipboard_sequence
 
     controller = SelectionToolsApp(app)
     controller.hooks.stop()
@@ -151,12 +152,27 @@ def main() -> int:
     check("内联标注不产生任何额外的顶层编辑窗口",
           not any(w is not overlay and type(w).__name__ == "ScreenshotEditor" and w.isVisible()
                   for w in QApplication.topLevelWidgets()))
+    auto_clip = QApplication.clipboard().pixmap()
+    check("选区确认后自动把原图复制进剪贴板（无需再点「复制」，浮层不关闭）",
+          not auto_clip.isNull()
+          and auto_clip.width() == inline_region.width() and auto_clip.height() == inline_region.height()
+          and auto_clip.toImage().pixelColor(10, 10).name() == "#20303f"
+          and controller._clip_seq == clipboard_sequence()
+          and controller._clip_ignore_until > time.time()
+          and overlay.is_editing and overlay.isVisible(),
+          f"{auto_clip.width()}x{auto_clip.height()} seq={controller._clip_seq}/{clipboard_sequence()}")
     overlay.cancel()
     app.processEvents()
     check("取消后浮层底图 / 画布 / 工具栏引用释放",
           not overlay.isVisible() and not overlay.is_editing
           and overlay._doc is None and overlay._canvas is None and overlay._toolbar is None
           and overlay._background is None)
+    controller.toolbar.hide_toolbar()
+    controller._clip_ignore_until = 0.0
+    controller._poll_clipboard_image()
+    app.processEvents()
+    check("自动复制后即使忽略窗口过期、浮层关闭，轮询也不会把自家原图当外部新图弹旧划词工具栏",
+          not controller.toolbar.isVisible())
 
     # ------------------------------------------------ 标注 → 钉桌面（标注后的图，原位）
     overlay, entered = begin_inline(inline_region)
@@ -189,6 +205,11 @@ def main() -> int:
     # ------------------------------------------------ 标注 → 复制；不误弹旧划词工具栏
     overlay, entered = begin_inline(inline_region)
     if overlay._doc is not None:
+        original_clip = QApplication.clipboard().pixmap()
+        check("自动复制的是尚未标注的原图（之后点「复制」才更新为标注图）",
+              original_clip.width() == inline_region.width()
+              and original_clip.toImage().pixelColor(50, 50).name() == "#20303f",
+              original_clip.toImage().pixelColor(50, 50).name())
         overlay._doc.add({"type": "pen", "points": [[10, 10], [100, 100]], "color": "#ffffff", "width": 5})
         overlay._finish("copy")
         app.processEvents()
@@ -215,6 +236,23 @@ def main() -> int:
     check("内联标注浮层开着时 Ctrl+C（比如复制框内文字）也不弹划词工具栏",
           not controller.toolbar.isVisible())
     overlay.cancel()
+    app.processEvents()
+
+    # ------------------------------------------------ 自动复制开关（默认开，可在 config.json 关掉）
+    saved_auto_copy = controller.cfg.get("screenshot_auto_copy", True)
+    controller.cfg["screenshot_auto_copy"] = False
+    QApplication.clipboard().setText("auto-copy-off-sentinel")
+    sentinel_seq = clipboard_sequence()
+    overlay, entered = begin_inline(inline_region)
+    app.processEvents()
+    check("screenshot_auto_copy=False：选区确认不写剪贴板（原剪贴板内容保留）",
+          QApplication.clipboard().text() == "auto-copy-off-sentinel"
+          and clipboard_sequence() == sentinel_seq and entered and overlay.is_editing,
+          f"text={QApplication.clipboard().text()!r} seq={clipboard_sequence()}/{sentinel_seq}")
+    overlay.cancel()
+    app.processEvents()
+    controller.cfg["screenshot_auto_copy"] = saved_auto_copy
+    QApplication.clipboard().setText("")
     app.processEvents()
 
     # ------------------------------------------------ 标注 → 保存

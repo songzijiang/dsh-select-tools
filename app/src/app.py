@@ -560,6 +560,7 @@ class SelectionToolsApp(QObject):
         self.overlay.cancelled.connect(self._on_overlay_cancelled)
         self.overlay.grab_failed.connect(self._on_grab_failed)
         self.overlay.gif_requested.connect(self.start_gif_recording)
+        self.overlay.edit_started.connect(self._on_overlay_edit_started)
         self.gif_recorder.finished.connect(self._on_gif_finished)
         self.gif_recorder.state_changed.connect(self._on_gif_state_changed)
         self.gif_recorder.failed.connect(lambda message: self.toast.pop(message, duration=3200))
@@ -1596,6 +1597,35 @@ class SelectionToolsApp(QObject):
         region = QRect(getattr(self.overlay, "last_region", QRect()))
         self._on_screenshot(pixmap, action, capture_region=region if region.isValid() else None)
 
+    def _write_screenshot_clipboard(self, pixmap, toast_text: str | None = None) -> bool:
+        """把截图图片写入剪贴板；自己写图时抑制剪贴板图片轮询误弹旧划词操作条。"""
+        before = clipboard_sequence()
+        # 这次写图是我们自己干的：剪贴板轮询不要把它当成"外部截图工具的新图"
+        self._clip_ignore_until = time.time() + 1.5
+        QApplication.clipboard().setPixmap(pixmap)
+        self._clip_seq = clipboard_sequence()
+        if not clipboard_write_landed(before):
+            # 图片写入同样可能被系统拒绝（Qt 不抛异常）
+            self.toast.pop("复制失败：剪贴板被其它程序占用，请重试", duration=2500)
+            return False
+        if toast_text:
+            self.toast.pop(toast_text, duration=1500)
+        return True
+
+    def _on_overlay_edit_started(self, pixmap) -> None:
+        """选区确认进入内联标注时，自动把选区原图复制到剪贴板（0.9.2 默认开）。
+
+        这里刻意不弹 toast：选完区立刻出现提示条会挡住选区 / 工具栏。复制失败才提示。
+        之后再标注并点「复制」/ Ctrl+C / Enter，会用带标注的合成图更新剪贴板。
+        """
+        if not self.cfg.get("screenshot_auto_copy", True):
+            return
+        try:
+            if self._write_screenshot_clipboard(pixmap):
+                logger.info("截图选区确认：已自动复制原图 %d×%d", pixmap.width(), pixmap.height())
+        except Exception:
+            logger.exception("自动复制截图失败")
+
     def _on_screenshot(self, pixmap, action: str, capture_region=None) -> None:
         # 这次框选手势的鼠标抬起马上就到（钩子是系统级的，看不到"我们刚把浮层藏了"）：
         # 那一刻它会回报一次"点在浮窗外面"，把下面刚弹出的结果面板连请求一起关掉。
@@ -1614,16 +1644,9 @@ class SelectionToolsApp(QObject):
             self._pin_screenshot(pixmap, region)
             return
         if action == "copy":
-            before = clipboard_sequence()
-            # 这次写图是我们自己干的：剪贴板轮询不要把它当成"外部截图工具的新图"
-            self._clip_ignore_until = time.time() + 1.5
-            QApplication.clipboard().setPixmap(pixmap)
-            self._clip_seq = clipboard_sequence()
-            if not clipboard_write_landed(before):
-                # 图片写入同样可能被系统拒绝（Qt 不抛异常）
-                self.toast.pop("复制失败：剪贴板被其它程序占用，请重试", duration=2500)
-                return
-            self.toast.pop(f"已复制截图 {pixmap.width()}×{pixmap.height()}", duration=1500)
+            self._write_screenshot_clipboard(
+                pixmap, f"已复制截图 {pixmap.width()}×{pixmap.height()}"
+            )
             return
         if action == "save":
             self._save_image(pixmap)

@@ -73,6 +73,8 @@ class ScreenshotOverlay(QWidget):
     """全屏截图选区控件。"""
 
     captured = Signal(QPixmap, str)     # 图片, 后续动作
+    #: 选区确认、进入内联标注时发出裁好的原图；app 据此自动写入剪贴板（0.9.2）。
+    edit_started = Signal(QPixmap)
     #: 「录制 GIF」：不裁剪图片，把选区在屏幕上的全局逻辑坐标交出去实时抓帧。
     gif_requested = Signal(QRect)
     cancelled = Signal()
@@ -990,6 +992,9 @@ class ScreenshotOverlay(QWidget):
             "进入内联截图标注：%dx%d，选区=%s",
             doc.base.width(), doc.base.height(), self._selection,
         )
+        # 选区一确认就把原图自动复制走；后面的标注 / 翻译 / 保存 / 贴图不影响这次复制。
+        # 用户之后点「复制」/ Ctrl+C / Enter 会再用带标注的合成图更新剪贴板。
+        self.edit_started.emit(pixmap)
         return True
 
     def _exit_edit(self) -> None:
