@@ -51,6 +51,11 @@ DEFAULTS: dict = {
     "hotkey": "f1",
     "hotkey_f1_migrated": False,
     "translate_hotkey": "ctrl+alt+t",
+    #: F2：把当前剪贴板图片钉到桌面；F3：开始/停止实时翻译字幕。
+    "pin_hotkey": "f2",
+    "subtitle_hotkey": "f3",
+    #: 实时字幕输入源："system"（系统声音回环）或 "microphone"（默认麦克风）。
+    "subtitle_source": "system",
     # GIF 录制：帧率与最长时长（秒）。键列在 DEFAULTS 里，用户手改 config.json 后能保留。
     "gif_fps": 10,
     "gif_max_seconds": 20,

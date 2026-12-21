@@ -6,11 +6,14 @@
 """
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
     QGuiApplication,
+    QImage,
     QPainter,
     QPen,
     QPixmap,
@@ -69,6 +72,217 @@ CHIP_GAP = 2
 DRAG_THRESHOLD = 6
 
 
+def virtual_screen_geometry(screens) -> QRect:
+    """全部屏幕在 Qt 逻辑坐标里的外接矩形（整个虚拟桌面）。"""
+    geometry = QRect()
+    for screen in screens:
+        try:
+            part = QRect(screen.geometry())
+        except Exception:
+            continue
+        if part.isNull() or part.isEmpty():
+            continue
+        geometry = QRect(part) if geometry.isNull() else geometry.united(part)
+    return geometry
+
+
+def _win32_monitor_rects() -> list[tuple]:
+    """Win32 物理显示器矩形：[(device, l, t, r, b, work_l, work_t, work_r, work_b), ...]."""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        class _MonitorInfoExW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32),
+            ]
+
+        result: list[tuple] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                            ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+        def _callback(hmon, hdc, rect, lparam):
+            info = _MonitorInfoExW()
+            info.cbSize = ctypes.sizeof(_MonitorInfoExW)
+            try:
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                    m, w = info.rcMonitor, info.rcWork
+                    result.append((
+                        str(info.szDevice),
+                        int(m.left), int(m.top), int(m.right), int(m.bottom),
+                        int(w.left), int(w.top), int(w.right), int(w.bottom),
+                    ))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumDisplayMonitors(0, 0, _callback, 0)
+        return result
+    except Exception:
+        logger.debug("枚举物理显示器失败", exc_info=True)
+        return []
+
+
+def desktop_screen_layout(screens):
+    """物理显示器布局 → 截图浮层使用的统一逻辑坐标（全部物理像素 ÷ 统一 DPR）。
+
+    为什么不用 QScreen.geometry 的并集：Windows 高 DPI 下 Qt 的 QScreen.geometry()
+    对副屏可能给出"物理原点 + 逻辑宽高"（例：1920×1080@125% 的副屏被报成
+    x=2560,w=1536）。把这种矩形直接并起来，多屏浮层画在副屏上会整体右/下偏几百像素。
+    这里改从 Win32 EnumDisplayMonitors 取各屏物理 rcMonitor/rcWork，统一用所有屏里
+    最大的 DPR 缩放到一个无缝的逻辑平面：浮层 setGeometry 后原生窗口正好覆盖
+    物理虚拟桌面，鼠标局部坐标也就是"物理像素 ÷ 统一 DPR"。
+
+    返回 (geometry, placements, dpr)，placements = [(screen, local_rect, local_avail_rect)]。
+    非 Windows / 纯测试假屏 / Win32 枚举失败时退回 QScreen.geometry 的旧并集算法。
+    """
+    screens = [screen for screen in screens if screen is not None]
+    if not screens:
+        return QRect(), [], 1.0
+    try:
+        dpr = max(1.0, max(float(screen.devicePixelRatio() or 1.0) for screen in screens))
+    except Exception:
+        dpr = 1.0
+    monitors = _win32_monitor_rects()
+    if monitors:
+        used: set[int] = set()
+        matched: list[tuple] = []
+        for screen in screens:
+            try:
+                g = QRect(screen.geometry())
+                sd = float(screen.devicePixelRatio() or dpr)
+            except Exception:
+                continue
+            want = (int(round(g.width() * sd)), int(round(g.height() * sd)))
+            found = -1
+            for index, m in enumerate(monitors):
+                if index in used:
+                    continue
+                _device, left, top, right, bottom, *_ = m
+                # Qt 在 Windows 上通常保留物理原点、给出逻辑宽高；优先按原点+物理尺寸匹配。
+                if (int(left) == g.left() and int(top) == g.top()
+                        and abs((right - left) - want[0]) <= 4
+                        and abs((bottom - top) - want[1]) <= 4):
+                    found = index
+                    break
+            if found < 0:
+                # 再按物理宽高（忽略 Qt 给的原点）匹配一次，兼容不同 Qt 版本。
+                for index, m in enumerate(monitors):
+                    if index in used:
+                        continue
+                    _device, left, top, right, bottom, *_ = m
+                    if (abs((right - left) - want[0]) <= 4
+                            and abs((bottom - top) - want[1]) <= 4):
+                        found = index
+                        break
+            if found >= 0:
+                used.add(found)
+                matched.append((screen, monitors[found], sd))
+        if len(matched) == len(screens):
+            min_x = min(m[1][1] for m in matched)
+            min_y = min(m[1][2] for m in matched)
+
+            def _local(px: int, py: int) -> tuple[int, int]:
+                return (int(round((px - min_x) / dpr)), int(round((py - min_y) / dpr)))
+
+            result: list[tuple] = []
+            rects: list[QRect] = []
+            for screen, m, _sd in matched:
+                _device, left, top, right, bottom, wl, wt, wr, wb = m
+                lx, ly = _local(left, top)
+                lr = QRect(lx, ly, max(1, int(round((right - left) / dpr))),
+                           max(1, int(round((bottom - top) / dpr))))
+                ax, ay = _local(wl, wt)
+                ar = QRect(ax, ay, max(1, int(round((wr - wl) / dpr))),
+                           max(1, int(round((wb - wt) / dpr))))
+                result.append((screen, lr, ar))
+                rects.append(lr)
+            geometry = QRect(rects[0])
+            for rect in rects[1:]:
+                geometry = geometry.united(rect)
+            return geometry, result, dpr
+
+    geometry = virtual_screen_geometry(screens)
+    result = []
+    for screen in screens:
+        g = QRect(screen.geometry()).translated(-geometry.topLeft())
+        try:
+            avail = QRect(screen.availableGeometry()).translated(-geometry.topLeft())
+        except Exception:
+            avail = QRect(g)
+        result.append((screen, g, avail))
+    return geometry, result, dpr
+
+
+def grab_virtual_background(screens, geometry: QRect | None = None, *,
+                            placements=None, dpr: float | None = None) -> QPixmap | None:
+    """把所有显示器抓成一张冻结底图（按各自逻辑位置摆放，统一最大 DPR）。
+
+    多屏 + 混合 DPI 下 Qt 不能用 showFullScreen()：那样只覆盖光标所在的一块屏。
+    按桌面布局（见 desktop_screen_layout）合成统一坐标；无 placements 时退回
+    QScreen.geometry 并集（供离屏 FakeScreen 单测用）。
+    任一块屏抓取失败只跳过它；全部失败才返回 None 让调用方报 "截屏失败"。
+    """
+    screens = [screen for screen in screens if screen is not None]
+    if geometry is None and not placements:
+        geometry = virtual_screen_geometry(screens)
+    if not screens or (geometry is None and not placements) or (
+            geometry is not None and (geometry.isNull() or geometry.isEmpty())):
+        return None
+    try:
+        if dpr is None:
+            dpr = max(1.0, max(float(screen.devicePixelRatio() or 1.0) for screen in screens))
+        dpr = max(1.0, float(dpr))
+    except Exception:
+        dpr = 1.0
+    if placements:
+        targets = [(entry[0], QRect(entry[1])) for entry in placements]
+        if geometry is None:
+            geometry = QRect(targets[0][1])
+            for _screen, rect in targets[1:]:
+                geometry = geometry.united(rect)
+    else:
+        targets = [(screen, QRect(screen.geometry()).translated(-geometry.topLeft()))
+                   for screen in screens]
+    width = max(1, int(round(geometry.width() * dpr)))
+    height = max(1, int(round(geometry.height() * dpr)))
+    background = QPixmap(width, height)
+    if background.isNull():
+        return None
+    # 先设 DPR 再画：QPainter 的坐标就按 Qt 逻辑坐标（与 QScreen.geometry 一致）走，
+    # 不会被误解成物理像素坐标只占左上角一块。
+    background.setDevicePixelRatio(dpr)
+    background.fill(QColor("#101218"))
+    painter = QPainter(background)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
+    grabbed = False
+    for screen, target in targets:
+        try:
+            shot = screen.grabWindow(0)
+        except Exception:
+            logger.warning("截屏失败：屏幕 %s grabWindow 异常", getattr(screen, "name", lambda: "?")(),
+                           exc_info=True)
+            shot = None
+        if shot is None or shot.isNull():
+            logger.warning("截屏失败：屏幕 %s grabWindow 返回空（跳过这块屏）",
+                           getattr(screen, "name", lambda: "?" )())
+            continue
+        painter.drawPixmap(target, shot)
+        grabbed = True
+    painter.end()
+    if not grabbed:
+        return None
+    return background
+
+
 class ScreenshotOverlay(QWidget):
     """全屏截图选区控件。"""
 
@@ -97,6 +311,9 @@ class ScreenshotOverlay(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
 
         self._screen = None
+        #: 本次截图各屏的 (QScreen, 浮层统一坐标 rect, 可用区 rect)，见 desktop_screen_layout。
+        self._screen_layout: list[tuple] = []
+        self._overlay_dpr = 1.0
         self._background: QPixmap | None = None
         self._origin = QPoint()
         self._current = QPoint()
@@ -158,12 +375,16 @@ class ScreenshotOverlay(QWidget):
         self._finishing = False
         self._gif_timer.stop()
         self._pending_gif_region = QRect()
-        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-        if screen is None:
+        screens = list(QGuiApplication.screens())
+        geometry, placements, overlay_dpr = desktop_screen_layout(screens)
+        if geometry.isNull() or geometry.isEmpty():
             return False
-        self._screen = screen
-        geometry = screen.geometry()
-        self._background = screen.grabWindow(0)
+        self._screen_layout = placements
+        self._overlay_dpr = overlay_dpr
+        self._screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        self._background = grab_virtual_background(
+            screens, geometry, placements=placements, dpr=overlay_dpr
+        )
         if self._background is None or self._background.isNull():
             # 取景失败（被系统/安全软件拒绝、远程桌面/锁屏）必须让调用方知道：
             # 旧实现只记一条 warning 然后照常返回 True，用户框选半天什么都不发生，
@@ -189,7 +410,12 @@ class ScreenshotOverlay(QWidget):
         self._hover_window_hwnd = 0
         self._press_window_rect = QRect()
         self.last_region = QRect()
-        self.showFullScreen()
+        # 不能 showFullScreen()：那只覆盖光标所在那一块屏，无法跨屏框选。
+        # geometry 是统一 DPR 的逻辑虚拟桌面（见 desktop_screen_layout），
+        # setGeometry 后原生窗口刚好覆盖所有物理显示器，副屏不会偏。
+        self.setGeometry(geometry)
+        self.show()
+        self.setGeometry(geometry)
         self.raise_()
         self.activateWindow()
         self.setFocus()
@@ -200,6 +426,39 @@ class ScreenshotOverlay(QWidget):
         self._refresh_hover_window()
         self._sync_idle_cursor()
         self.update()
+        return True
+
+    def begin_for_pin(self, global_rect: QRect, image: QImage) -> bool:
+        """单击桌面贴图：以这张贴图为选区，直接进入同一套内联标注工具栏。
+
+        先按整个虚拟桌面抓一张底图，再把贴图原图（按它在屏幕上的几何）盖回选区，
+        让画布拿到的是干净贴图（不含悬停边框 / ✕）。工具栏因此是可翻译、记录、
+        绘图、加文字的完整三行版，而不是剪贴板图片的六按钮简版。
+        """
+        if image is None or image.isNull():
+            return False
+        if not self.begin():
+            return False
+        local = self._global_rect_to_local(global_rect)
+        visible = local.intersected(self.rect())
+        if visible.width() < 3 or visible.height() < 3:
+            self._cancel()
+            return False
+        try:
+            if self._background is not None and not self._background.isNull():
+                painter = QPainter(self._background)
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                painter.drawPixmap(local, QPixmap.fromImage(image))
+                painter.end()
+            self._selection = visible
+            self._current = visible.center()
+            if not self._enter_edit():
+                self._cancel()
+                return False
+        except Exception:
+            logger.exception("从贴图进入内联标注失败")
+            self._cancel()
+            return False
         return True
 
     # ------------------------------------------------------------------ 绘制
@@ -539,6 +798,44 @@ class ScreenshotOverlay(QWidget):
         self.update()
 
     # ------------------------------------------------------------------ 悬停窗口
+    def _global_rect_to_local(self, global_rect: QRect) -> QRect:
+        """Qt 全局逻辑坐标（QScreen.geometry 体系）→ 浮层统一坐标。
+
+        对于副屏，QScreen.geometry 的原点是物理像素（未除 DPR），而浮层用的是
+        “物理像素 ÷ 统一 DPR”的无缝平面；这里按命中的屏幕把两者对齐。
+        没有布局信息（旧测试直接设置 _background）时退回减浮层原点。
+        """
+        rect = QRect(global_rect)
+        best = None
+        best_area = 0
+        for entry in getattr(self, "_screen_layout", []) or []:
+            try:
+                screen = entry[0]
+                screen_geo = QRect(screen.geometry())
+            except Exception:
+                continue
+            overlap = screen_geo.intersected(rect)
+            area = overlap.width() * overlap.height() if overlap.isValid() and not overlap.isEmpty() else 0
+            if area > best_area:
+                best_area = area
+                best = entry
+        if best is not None and best_area > 0:
+            screen, local_rect, _avail = best
+            try:
+                screen_geo = QRect(screen.geometry())
+                overlay_dpr = float(self._overlay_dpr or 1.0)
+                screen_dpr = float(screen.devicePixelRatio() or overlay_dpr)
+                ratio = screen_dpr / overlay_dpr if overlay_dpr else 1.0
+                return QRect(
+                    int(local_rect.x() + round((rect.x() - screen_geo.x()) * ratio)),
+                    int(local_rect.y() + round((rect.y() - screen_geo.y()) * ratio)),
+                    max(1, int(round(rect.width() * ratio))),
+                    max(1, int(round(rect.height() * ratio))),
+                )
+            except Exception:
+                logger.debug("换算跨屏全局坐标失败", exc_info=True)
+        return rect.translated(-self.geometry().topLeft())
+
     def _refresh_hover_window(self) -> bool:
         """查询光标下最上层可见窗口并换成浮层本地坐标；只在未框选时生效。"""
         result = None
@@ -554,7 +851,7 @@ class ScreenshotOverlay(QWidget):
         if result:
             try:
                 hwnd, global_rect = result
-                rect = QRect(global_rect).translated(-self.geometry().topLeft()).intersected(self.rect())
+                rect = self._global_rect_to_local(global_rect).intersected(self.rect())
                 hwnd = int(hwnd)
             except Exception:
                 rect = QRect()
@@ -1028,14 +1325,19 @@ class ScreenshotOverlay(QWidget):
         toolbar = self._toolbar
         if toolbar is None or not self._selection.isValid():
             return
-        screen = (
-            QGuiApplication.screenAt(self.mapToGlobal(self._selection.center()))
-            or QGuiApplication.primaryScreen()
-        )
+        # 跨屏选区：挑与选区重叠面积最大的那块屏，用它的统一坐标可用区放工具栏。
+        # 不能用 QScreen.screenAt(选区中心)：物理/逻辑屏间可能有缝隙。
         avail = QRect(self.rect())
-        if screen is not None:
-            candidate = screen.availableGeometry().translated(-self.geometry().topLeft())
-            clipped = candidate.intersected(self.rect())
+        best_avail = None
+        best_area = 0
+        for _screen, local_rect, avail_rect in (getattr(self, "_screen_layout", []) or []):
+            overlap = QRect(local_rect).intersected(self._selection)
+            area = overlap.width() * overlap.height() if overlap.isValid() and not overlap.isEmpty() else 0
+            if area > best_area:
+                best_area = area
+                best_avail = QRect(avail_rect)
+        if best_avail is not None:
+            clipped = best_avail.intersected(self.rect())
             if clipped.isValid() and not clipped.isEmpty():
                 avail = clipped
         pad = 8

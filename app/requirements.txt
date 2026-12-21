@@ -4,3 +4,6 @@ requests>=2.31
 Pillow>=10.0
 # 朗读（划词工具栏「朗读」）：Edge 在线语音，免 API Key。缺了只会让朗读报错，不影响其它功能。
 edge-tts>=7.4
+# 实时翻译字幕（F3）：WASAPI 系统声回环 + 默认麦克风采集，numpy 用于重采样/静音切段。
+soundcard>=0.4.6
+numpy>=1.26

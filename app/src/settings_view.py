@@ -273,8 +273,14 @@ class SettingsWindow(FloatingWindow):
         self.hk_translate.setPlaceholderText("例如 F1 或 alt+q")
         self.hk_selection = QLineEdit()
         self.hk_selection.setPlaceholderText("例如 alt+t")
+        self.hk_pin = QLineEdit()
+        self.hk_pin.setPlaceholderText("例如 F2")
+        self.hk_subtitle = QLineEdit()
+        self.hk_subtitle.setPlaceholderText("例如 F3")
         form_hk.addRow(self._label("截图翻译"), self.hk_translate)
         form_hk.addRow(self._label("翻译选中文字"), self.hk_selection)
+        form_hk.addRow(self._label("剪贴板图片钉桌面"), self.hk_pin)
+        form_hk.addRow(self._label("实时翻译字幕"), self.hk_subtitle)
         lay_select.addLayout(form_hk)
 
         # 2026-12-14 简化：只留一个总开关。「结果面板显示原文」与两个气泡开关
@@ -752,6 +758,8 @@ class SettingsWindow(FloatingWindow):
                 self._select_combo(self.combo_target, str(cfg.get("target_lang", "中文")))
             self.hk_translate.setText(str(cfg.get("hotkey", "")))
             self.hk_selection.setText(str(cfg.get("translate_hotkey", "")))
+            self.hk_pin.setText(str(cfg.get("pin_hotkey", "f2") or "f2"))
+            self.hk_subtitle.setText(str(cfg.get("subtitle_hotkey", "f3") or "f3"))
             self.cb_toolbar.setChecked(bool(cfg.get("toolbar_enabled", True)))
             self._select_combo(self.combo_engine, str(cfg.get("tts_engine", "sapi") or "sapi"))
             self._select_combo(self.combo_voice, str(cfg.get("tts_voice", "") or ""))
@@ -855,6 +863,8 @@ class SettingsWindow(FloatingWindow):
             "vision_model": self.vision_model.currentText().strip() or "deepseek-flash",
             "hotkey": self.hk_translate.text().strip().lower(),
             "translate_hotkey": self.hk_selection.text().strip().lower(),
+            "pin_hotkey": self.hk_pin.text().strip().lower() or "f2",
+            "subtitle_hotkey": self.hk_subtitle.text().strip().lower() or "f3",
             "toolbar_enabled": self.cb_toolbar.isChecked(),
             "tts_engine": self.combo_engine.currentData() or "sapi",
             "tts_voice": self._voice_value(),
@@ -865,6 +875,7 @@ class SettingsWindow(FloatingWindow):
             "workspace": self.workspace_edit.text().strip(),
             "notes_path": self.notes_path_edit.text().strip(),
             # ---- 已从界面移除，固定沿用现值 / 默认 ----
+            "subtitle_source": self._keep("subtitle_source"),
             "theme": self._keep("theme"),
             "ball_color": self._keep("ball_color"),
             "ball_opacity": self._keep("ball_opacity"),

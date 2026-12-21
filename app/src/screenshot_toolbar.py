@@ -6,13 +6,13 @@
 
 2026-12-21 按用户反馈重排（无「截图划词 / 截图操作」说明文字）：
 
-* 第一行：截图翻译 / 仅取文字 / 记录 / 发给 DSH（原来的划词动作）；
+* 第一行：截图翻译 / 仅取文字 / 记录 / 发给 DSH、小图钉（钉在桌面）、保存；
 * 第二行：矩形、椭圆、箭头、画笔、荧光笔、文字、马赛克、序号；
-* 第三行：色板 + 线宽步进器 | 撤销 / 重做 | 钉在桌面、录制 GIF、保存、复制、关闭。
+* 第三行：色板 + 线宽步进器 | 撤销 / 重做 | 录制 GIF。
 
-宽屏固定三行（把原来的一长条「截图操作」拆成了两行）；较窄时按按钮级流式换行，
-不把按钮裁出屏幕。按钮全部 NoFocus，快捷键统一由截图浮层处理；线宽步进器也只吃
-鼠标点击，不抢画布焦点。
+「复制」「关闭」不做按钮（Ctrl+C / Enter 复制、Esc / 右键取消）。宽屏固定三行并按
+自然宽度等距伸展，三行基本等宽；较窄时按按钮级流式换行，不把按钮裁出屏幕。
+按钮全部 NoFocus，快捷键统一由截图浮层处理；线宽步进器也只吃鼠标点击，不抢画布焦点。
 """
 from __future__ import annotations
 
@@ -32,13 +32,13 @@ from .screenshot_editor import DEFAULT_COLOR, DEFAULT_WIDTH, SWATCHES, TOOLS
 
 #: (动作, 文案, 提示, 是否主按钮)
 TEXT_ACTIONS: list[tuple[str, str, str, bool]] = [
-    ("translate", "截图翻译", "翻译标注后的图片文字", True),
+    ("translate", "截图翻译", "翻译标注后的图片文字", False),
     ("text", "仅取文字", "识别标注后图片里的文字", False),
     ("record", "记录", "识别文字并归档到待办 / 日历 / 收藏", False),
     ("chat", "发给 DSH", "把标注后的图片交给 DSH 新对话", False),
 ]
 OUTPUT_ACTIONS: list[tuple[str, str, str, bool]] = [
-    ("pin", "钉在桌面", "把标注后的图片钉在桌面原位", False),
+    ("pin", "📌", "钉在桌面：把标注后的图片钉在桌面原位", False),
     ("gif", "录制 GIF", "按原选区录制 GIF（录制的是原桌面动态区域）", False),
     ("save", "保存", "保存为 PNG (Ctrl+S)；复制用 Ctrl+C / Enter，取消用 Esc", True),
 ]
@@ -176,6 +176,7 @@ class ScreenshotInlineToolbar(QFrame):
         self._seps: list[QFrame] = []
         #: 每行实际放进去的控件（含分隔线），供测试 / 调试查看。
         self._rows: list[list[QWidget]] = []
+        self._row_spacings: list[int] = []
 
         self._root = QVBoxLayout(self)
         self._root.setContentsMargins(*_ROOT_MARGINS)
@@ -265,13 +266,19 @@ class ScreenshotInlineToolbar(QFrame):
             button.clicked.connect(lambda checked=False, a=action: self.action_triggered.emit(a))
             self.action_buttons[action] = button
             self._output_items.append(button)
-        # 宽屏三行按“内容宽度接近”排：
-        #   第一行：四个划词动作 | 撤销 / 重做 | 保存
+        # 宽屏三行按“内容宽度接近”排，并用行内距把三行拉到等宽：
+        #   第一行：四个划词动作 | 小图钉 | 保存
         #   第二行：八个标注工具
-        #   第三行：色板 / 字号 | 钉在桌面 / 录制 GIF
+        #   第三行：色板 / 字号 | 撤销 / 重做 | 录制 GIF
         # 「复制」「关闭」不再做按钮（快捷键仍是 Ctrl+C / Enter 复制、Esc 取消）。
+        pin_button = self.action_buttons["pin"]
+        pin_button.setObjectName("PinIcon")
+        pin_button.setFixedWidth(30)
+        pin_button.setAccessibleName("钉在桌面")
+        pin_button.setToolTip("钉在桌面：把标注后的图片钉在桌面原位")
         self._save_items = [self.action_buttons["save"]]
-        self._pin_gif_items = [self.action_buttons["pin"], self.action_buttons["gif"]]
+        self._pin_items = [pin_button]
+        self._gif_items = [self.action_buttons["gif"]]
 
     def _apply_style(self) -> None:
         light = styles.is_light()
@@ -313,6 +320,7 @@ class ScreenshotInlineToolbar(QFrame):
                 border-color: {accent_hover};
             }}
             QPushButton:disabled {{ color: {styles.TEXT_FAINT}; background: {disabled_bg}; border-color: {btn_border}; }}
+            QPushButton#PinIcon {{ padding: 0; font-size: 15px; font-weight: 400; }}
             QLabel#StepLabel {{ color: {styles.TEXT_DIM}; background: transparent; font-size: 12px; font-weight: 600; }}
             QFrame#WidthStepper {{ background: transparent; border: none; }}
             QPushButton#StepButton {{
@@ -360,16 +368,17 @@ class ScreenshotInlineToolbar(QFrame):
 
     # ------------------------------------------------------------- 布局
     @staticmethod
-    def _measure_row(items: list) -> int:
+    def _measure_row(items: list, spacing: int = _ITEM_GAP) -> int:
         def width_of(item) -> int:
             if item is _SEP:
                 return 1
             # 固定尺寸控件（色板 20×20、步进器 86×30）的 sizeHint 可能仍按 QSS
             # padding 算出虚高值；布局实际会尊重 maximumWidth，这里要按真实宽度量。
-            return min(int(item.sizeHint().width()), int(item.maximumWidth()))
+            return min(max(int(item.sizeHint().width()), int(item.minimumWidth())),
+                       int(item.maximumWidth()))
 
         total = sum(width_of(item) for item in items)
-        return total + _ITEM_GAP * max(0, len(items) - 1)
+        return total + int(spacing) * max(0, len(items) - 1)
 
     def _ensure_rows(self, count: int) -> None:
         while len(self._row_widgets) < count:
@@ -396,8 +405,9 @@ class ScreenshotInlineToolbar(QFrame):
             self._seps.append(sep)
         return self._seps[index]
 
-    def _arrange(self, rows: list[list]) -> None:
+    def _arrange(self, rows: list[list], spacings: list[int] | None = None) -> None:
         self._ensure_rows(len(rows))
+        spacings = list(spacings or [])
         for layout in self._row_layouts:
             while layout.count():
                 layout.takeAt(0)
@@ -406,6 +416,7 @@ class ScreenshotInlineToolbar(QFrame):
         actual_rows: list[list[QWidget]] = []
         for index, items in enumerate(rows):
             layout = self._row_layouts[index]
+            layout.setSpacing(int(spacings[index]) if index < len(spacings) else _ITEM_GAP)
             actual: list[QWidget] = []
             for item in items:
                 if item is _SEP:
@@ -426,6 +437,10 @@ class ScreenshotInlineToolbar(QFrame):
             if id(sep) not in used:
                 sep.hide()
         self._rows = actual_rows
+        self._row_spacings = [
+            int(spacings[index]) if index < len(spacings) else _ITEM_GAP
+            for index in range(len(rows))
+        ]
 
     def _append_segment(self, rows: list[list], segment: list[QWidget], avail: int,
                         *, always_new: bool = False) -> None:
@@ -456,28 +471,39 @@ class ScreenshotInlineToolbar(QFrame):
             widget.ensurePolished()
         avail = max(80, max_width - (_ROOT_MARGINS[0] + _ROOT_MARGINS[2]) - 2)
 
-        # 首选（宽屏 / 常见窗口）：三行自然宽度都在 ~450–465px，基本等宽。
+        # 首选（宽屏 / 常见窗口）。用户指定：小图钉在第一行、撤销重做在第三行。
         balanced = [
-            self._text_items + [_SEP] + self._history_items + [_SEP] + self._save_items,
+            self._text_items + [_SEP] + self._pin_items + [_SEP] + self._save_items,
             list(self._tool_items),
-            self._style_items + [_SEP] + self._pin_gif_items,
+            self._style_items + [_SEP] + self._history_items + [_SEP] + self._gif_items,
         ]
-        if all(self._measure_row(row) <= avail for row in balanced):
+        balanced_widths = [self._measure_row(row) for row in balanced]
+        spacings = [_ITEM_GAP] * len(balanced)
+        if all(width <= avail for width in balanced_widths):
             rows: list[list] = balanced
+            # 三行自然宽度不一致（~397 / 445 / 487）：把较短行的行内距略微放宽，
+            # 让三行右边缘基本对齐，又不改变任何按钮的自然宽度。
+            target = max(balanced_widths)
+            for index, (row, natural) in enumerate(zip(rows, balanced_widths)):
+                gaps = max(1, len(row) - 1)
+                spacings[index] = _ITEM_GAP + max(0, target - natural) // gaps
         else:
             # 窄屏 / 极小选区：退回流式折行，按按钮切分，保证全部留在栏内。
             rows = []
             self._append_segment(rows, self._text_items, avail, always_new=True)
+            self._append_segment(rows, self._pin_items, avail)
+            self._append_segment(rows, self._save_items, avail)
             self._append_segment(rows, self._tool_items, avail, always_new=True)
             self._append_segment(rows, self._style_items, avail, always_new=True)
             self._append_segment(rows, self._history_items, avail)
-            self._append_segment(rows, self._save_items, avail)
-            self._append_segment(rows, self._pin_gif_items, avail)
+            self._append_segment(rows, self._gif_items, avail)
+            spacings = [_ITEM_GAP] * len(rows)
 
-        self._arrange(rows)
+        self._arrange(rows, spacings)
         self._root.invalidate()
         self._root.activate()
-        widest = max(self._measure_row(row) for row in rows)
+        widest = max(self._measure_row(row, spacing)
+                     for row, spacing in zip(rows, spacings))
         width = max(1, min(max_width, widest + _ROOT_MARGINS[0] + _ROOT_MARGINS[2] + 2))
         height = (
             _ROOT_MARGINS[1] + _ROOT_MARGINS[3] + len(rows) * _ROW_HEIGHT
@@ -485,6 +511,11 @@ class ScreenshotInlineToolbar(QFrame):
         )
         self.setFixedSize(int(width), int(height))
         return QSize(int(width), int(height))
+
+    def row_widths(self) -> list[int]:
+        """当前三行（含实际行内距）的内容宽度；用于确认基本等宽。"""
+        return [self._measure_row(row, spacing)
+                for row, spacing in zip(self._rows, self._row_spacings)]
 
     # ------------------------------------------------------------- 供测试 / 调试
     def row_index_of_button(self, button: QPushButton) -> int:

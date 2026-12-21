@@ -86,6 +86,7 @@ class FakeKey:
 def main() -> int:
     from PySide6.QtCore import QPoint, QPointF, QRect, Qt
     from PySide6.QtGui import QColor, QGuiApplication, QImage
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -117,12 +118,32 @@ def main() -> int:
     check("贴图初始几何正确", win.geometry() == QRect(100, 100, 120, 80), str(win.geometry()))
     check("贴图初始拥有焦点（可直接按 Esc）", win.focusPolicy() == Qt.StrongFocus)
 
+    # 单击（选中贴图）：不移动，发出 selected；app 用它弹出图片工具栏
+    clicks: list[str] = []
+    forwarded: list[str] = []
+    win.selected.connect(clicks.append)
+    manager.pin_selected.connect(forwarded.append)
+    before_click = QRect(win.geometry())
+    win.mousePressEvent(FakeMouse((60, 40), (160, 140)))
+    win.mouseReleaseEvent(FakeMouse((60, 40), (160, 140)))
+    app.processEvents()
+    check("单击后先等双击判定：不立即弹标注", not clicks and not forwarded,
+          f"clicks={clicks} forwarded={forwarded}")
+    QTest.qWait(QApplication.doubleClickInterval() + 80)
+    check("单击贴图（不拖动）发出 selected 信号并原样转发，位置不变",
+          clicks == [win.pin_id] and forwarded == [win.pin_id] and win.geometry() == before_click,
+          f"clicks={clicks} forwarded={forwarded} geo={win.geometry()}")
+    clicks.clear()
+    forwarded.clear()
+
     # 拖动
     win.mousePressEvent(FakeMouse((60, 40), (160, 140)))
     win.mouseMoveEvent(FakeMouse((80, 50), (180, 150)))
     win.mouseReleaseEvent(FakeMouse((80, 50), (180, 150)))
     app.processEvents()
     check("拖动移动窗口", win.geometry().topLeft() == QPoint(120, 110), str(win.geometry()))
+    check("拖动贴图不误触 selected（只有单击才算选中）",
+          not clicks and not forwarded, f"clicks={clicks} forwarded={forwarded}")
 
     moved = QRect(win.geometry())
     # 右下角等比放大

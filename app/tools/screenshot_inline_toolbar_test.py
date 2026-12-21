@@ -79,6 +79,7 @@ def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     from src import styles
     from src.screenshot import GIF_EDIT_DELAY_MS, ScreenshotOverlay
+    from src.screenshot import grab_virtual_background, virtual_screen_geometry
     from src.screenshot_editor import DEFAULT_COLOR, DEFAULT_WIDTH, SWATCHES, TOOLS
     from src.screenshot_toolbar import (
         OUTPUT_ACTIONS, ScreenshotInlineToolbar, TEXT_ACTIONS, TOOL_LABELS,
@@ -94,16 +95,16 @@ def main() -> int:
     app.processEvents()
     check("宽屏：工具栏恰好三行", len(bar._rows) == 3, str([len(r) for r in bar._rows]))
     row0_widgets = [*(bar.action_buttons[a] for a, *_ in TEXT_ACTIONS),
-                    bar.undo_button, bar.redo_button, bar.action_buttons["save"]]
-    check("宽屏：第一行放四个划词动作 + 撤销 / 重做 + 保存",
+                    bar.action_buttons["pin"], bar.action_buttons["save"]]
+    check("宽屏：第一行放四个划词动作 + 小图钉 + 保存",
           all(bar.row_index_of_button(widget) == 0 for widget in row0_widgets),
           str([bar.row_index_of_button(widget) for widget in row0_widgets]))
     check("宽屏：第二行只放八个标注工具",
           all(bar.row_index_of_button(button) == 1 for button in bar.tool_buttons.values()),
           str([bar.row_index_of_button(button) for button in bar.tool_buttons.values()]))
     row2_widgets = [*bar.swatches.values(), bar.width_spin,
-                    bar.action_buttons["pin"], bar.action_buttons["gif"]]
-    check("宽屏：第三行放色板 / 字号 + 钉在桌面 / 录制 GIF",
+                    bar.undo_button, bar.redo_button, bar.action_buttons["gif"]]
+    check("宽屏：第三行放色板 / 字号 + 撤销 / 重做 + 录制 GIF",
           all(bar.row_index_of_button(widget) == 2 for widget in row2_widgets),
           str([bar.row_index_of_button(widget) for widget in row2_widgets]))
     labels = [label.text() for label in bar.findChildren(QLabel)]
@@ -113,12 +114,19 @@ def main() -> int:
           [b.text() for b in (bar.action_buttons[a] for a, *_ in TEXT_ACTIONS)]
           == ["截图翻译", "仅取文字", "记录", "发给 DSH"],
           str([b.text() for a, *_ in TEXT_ACTIONS for b in [bar.action_buttons[a]]]))
-    check("工具栏输出动作只剩钉在桌面 / 录制 GIF / 保存",
+    check("输出动作：小图钉（钉在桌面）/ 录制 GIF / 保存",
           [bar.action_buttons[a].text() for a, *_ in OUTPUT_ACTIONS]
-          == ["钉在桌面", "录制 GIF", "保存"])
+          == ["📌", "录制 GIF", "保存"]
+          and bar.action_buttons["pin"].accessibleName() == "钉在桌面")
     check("「复制」「关闭」按钮已移除（快捷键仍可复制 / 取消）",
           "copy" not in bar.action_buttons and "cancel" not in bar.action_buttons
           and all(b.text() not in ("复制", "关闭") for b in bar.action_buttons.values()))
+    bar.select_tool("rect")
+    check("只有保存和当前选中的工具是主高亮，截图翻译不高亮",
+          bar.action_buttons["translate"].objectName() != "Primary"
+          and bar.action_buttons["save"].objectName() == "Primary"
+          and bar.tool_buttons["rect"].isChecked()
+          and sum(1 for b in bar.tool_buttons.values() if b.isChecked()) == 1)
     check("工具栏：8 个标注工具按钮（矩形…序号）",
           list(bar.tool_buttons) == [k for k, _l, _t in TOOLS]
           and all(bar.tool_buttons[k].text() == TOOL_LABELS[k] for k in bar.tool_buttons))
@@ -141,9 +149,9 @@ def main() -> int:
           < bar.swatches[SWATCHES[0]].mapTo(bar, bar.swatches[SWATCHES[0]].rect().center()).y())
     check("宽屏紧凑：三行高度约 118px", 106 <= size.height() <= 134, str(size))
     check("宽屏：工具栏宽度明显收窄（≤ 900px）", size.width() <= 900, str(size))
-    row_widths = [bar._measure_row(row) for row in bar._rows]
-    check("宽屏：三行宽度接近（最大最小差 ≤ 45px）",
-          max(row_widths) - min(row_widths) <= 45, str(row_widths))
+    row_widths = bar.row_widths()
+    check("宽屏：三行等宽（最大最小差 ≤ 30px）",
+          max(row_widths) - min(row_widths) <= 30, str(row_widths))
 
     def all_inside(parent, widgets) -> bool:
         for widget in widgets:
@@ -193,8 +201,8 @@ def main() -> int:
     app.processEvents()
     msize = medium.fit_width(520)
     app.processEvents()
-    check("中等窄屏（520）：三行仍容纳全部控件且不超宽",
-          len(medium._rows) >= 3 and msize.width() <= 520
+    check("中等窄屏（520）：允许折行但不丢按钮且不超宽",
+          3 <= len(medium._rows) <= 6 and msize.width() <= 520
           and len(medium.action_buttons) == len(TEXT_ACTIONS) + len(OUTPUT_ACTIONS)
           and all_inside(medium, [*medium.action_buttons.values(), *medium.tool_buttons.values(),
                                   *medium.swatches.values(), medium.width_spin,
@@ -243,6 +251,69 @@ def main() -> int:
     narrow.deleteLater()
     medium.deleteLater()
     very_narrow.deleteLater()
+
+    # ============================================================ A2. 多屏虚拟桌面
+    class FakeScreen:
+        def __init__(self, rect, color, dpr=1.0, fail=False):
+            self._rect = QRect(rect)
+            self._color = color
+            self._dpr = float(dpr)
+            self._fail = fail
+
+        def geometry(self):
+            return QRect(self._rect)
+
+        def devicePixelRatio(self):
+            return self._dpr
+
+        def name(self):
+            return "FakeScreen"
+
+        def grabWindow(self, wid=0):
+            if self._fail:
+                return QPixmap()
+            pm = QPixmap(max(1, int(round(self._rect.width() * self._dpr))),
+                         max(1, int(round(self._rect.height() * self._dpr))))
+            pm.fill(QColor(self._color))
+            pm.setDevicePixelRatio(self._dpr)
+            return pm
+
+    screens = [
+        FakeScreen(QRect(0, 0, 100, 80), "#ff0000"),
+        FakeScreen(QRect(100, 0, 100, 80), "#00ff00"),
+        FakeScreen(QRect(0, 80, 200, 80), "#0000ff"),
+    ]
+    geo = virtual_screen_geometry(screens)
+    check("多屏：虚拟桌面 = 所有 QScreen.geometry 的并集",
+          geo == QRect(0, 0, 200, 160), str(geo))
+    bg = grab_virtual_background(screens, geo)
+    check("多屏：每次抓屏按各自逻辑位置合成进同一张底图",
+          bg is not None and bg.devicePixelRatio() == 1.0
+          and bg.width() == 200 and bg.height() == 160
+          and bg.toImage().pixelColor(50, 40).name() == "#ff0000"
+          and bg.toImage().pixelColor(150, 40).name() == "#00ff00"
+          and bg.toImage().pixelColor(100, 120).name() == "#0000ff",
+          f"size={bg.width()}x{bg.height()}" if bg is not None else "None")
+
+    mixed = [
+        FakeScreen(QRect(0, 0, 100, 80), "#ff0000", 1.0),
+        FakeScreen(QRect(120, 10, 80, 60), "#00ff00", 1.5),
+    ]
+    mgeo = virtual_screen_geometry(mixed)
+    mbg = grab_virtual_background(mixed, mgeo)
+    check("混合 DPR 多屏：统一用最大 DPR 合成，位置和颜色不串",
+          mgeo == QRect(0, 0, 200, 80) and mbg is not None
+          and mbg.devicePixelRatio() == 1.5 and mbg.width() == 300 and mbg.height() == 120
+          and mbg.toImage().pixelColor(75, 60).name() == "#ff0000"
+          and mbg.toImage().pixelColor(225, 45).name() == "#00ff00",
+          f"geo={mgeo} pix={mbg.size() if mbg is not None else None}")
+    partial = [FakeScreen(QRect(0, 0, 50, 50), "#ff0000", 1.0),
+               FakeScreen(QRect(50, 0, 50, 50), "#00ff00", 1.0, fail=True)]
+    pbg = grab_virtual_background(partial)
+    check("多屏：某一屏抓取失败时保留其余屏幕，全部失败才返回 None",
+          pbg is not None and pbg.width() == 100 and pbg.height() == 50
+          and pbg.toImage().pixelColor(25, 25).name() == "#ff0000"
+          and grab_virtual_background([FakeScreen(QRect(0, 0, 50, 50), "#ff0000", 1.0, fail=True)]) is None)
 
     # ============================================================ B. 浮层内联编辑
     def make_overlay(width=800, height=760, dpr=1.0, selection=QRect(60, 60, 420, 240),

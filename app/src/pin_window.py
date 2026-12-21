@@ -71,6 +71,8 @@ class PinWindow(QWidget):
     close_requested = Signal(str)
     notice = Signal(str)
     image_copied = Signal()
+    #: 单击（不是拖动/缩放）选中这张贴图：app 用它弹出图片工具栏。
+    selected = Signal(str)
 
     def __init__(self, pin_id: str, image: QImage, geometry: QRect,
                  file_name: str = "", restore: bool = False, parent=None):
@@ -82,6 +84,13 @@ class PinWindow(QWidget):
         self._dragging: str | None = None
         self._press_global = QPoint()
         self._press_rect = QRect()
+        self._press_moved = False
+        # 单击延迟一个系统双击间隔再算“选中贴图”：双击仍然是关闭贴图，
+        # 不能第一下松手就弹全屏标注，把第二下吞掉。
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.setInterval(max(180, int(QApplication.doubleClickInterval())))
+        self._click_timer.timeout.connect(self._emit_selected)
         self._hover = False
         self._close_hover = False
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -108,6 +117,17 @@ class PinWindow(QWidget):
 
     def _close_button_rect(self) -> QRect:
         return QRect(self.width() - 30, 6, 24, 24)
+
+    def image(self) -> QImage:
+        """当前贴图图像（副本）；工具栏的动作基于这份图片，不依赖窗口存活。"""
+        return self._image.copy()
+
+    def _emit_selected(self) -> None:
+        try:
+            if self.isVisible():
+                self.selected.emit(self.pin_id)
+        except RuntimeError:
+            pass
 
     # ------------------------------------------------------------- 绘制
     def paintEvent(self, event):  # noqa: N802
@@ -155,6 +175,8 @@ class PinWindow(QWidget):
 
     # ------------------------------------------------------------- 鼠标
     def mousePressEvent(self, event):  # noqa: N802
+        # 按下就取消还没到点的单击：拖拽 / 双击绝不能误触发“选中贴图”。
+        self._click_timer.stop()
         if event.button() == Qt.RightButton:
             self._show_menu(event.globalPosition().toPoint())
             return
@@ -172,6 +194,7 @@ class PinWindow(QWidget):
         self._dragging = zone or "move"
         self._press_global = event.globalPosition().toPoint()
         self._press_rect = QRect(self.geometry())
+        self._press_moved = False
         if self._dragging == "move":
             self.setCursor(Qt.ClosedHandCursor)
         else:
@@ -181,6 +204,8 @@ class PinWindow(QWidget):
     def mouseMoveEvent(self, event):  # noqa: N802
         if self._dragging is not None:
             delta = event.globalPosition().toPoint() - self._press_global
+            if delta.manhattanLength() >= 4:
+                self._press_moved = True
             if self._dragging == "move":
                 self.move(self._press_rect.x() + delta.x(), self._press_rect.y() + delta.y())
             else:
@@ -246,6 +271,11 @@ class PinWindow(QWidget):
             return
         mode = self._dragging
         self._dragging = None
+        moved = bool(self._press_moved)
+        self._press_moved = False
+        if mode == "move" and not moved and self.geometry() != self._press_rect:
+            # 单击时几像素手抖：贴图没真被拖动，恢复原位再当“选中贴图”。
+            self.setGeometry(self._press_rect)
         if mode == "move":
             # 不让贴图被拖到所有屏幕之外找不回来：至少留 48px 在可见桌面里。
             clamped = clamp_geometry(QRect(self.geometry()))
@@ -261,11 +291,14 @@ class PinWindow(QWidget):
         else:
             self.setCursor(Qt.OpenHandCursor)
         self.update()
+        if mode == "move" and not moved:
+            self._click_timer.start()
 
     def mouseDoubleClickEvent(self, event):  # noqa: N802
         if event.button() == Qt.LeftButton and not self._close_button_rect().contains(
             event.position().toPoint()
         ):
+            self._click_timer.stop()
             self._request_close()
             return
         super().mouseDoubleClickEvent(event)
@@ -360,10 +393,12 @@ class PinWindow(QWidget):
             self._request_close()
 
     def _request_close(self) -> None:
+        self._click_timer.stop()
         if not self.closing_allowed:
             self.close_requested.emit(self.pin_id)
 
     def closeEvent(self, event):  # noqa: N802
+        self._click_timer.stop()
         if self.closing_allowed:
             super().closeEvent(event)
             return
@@ -377,6 +412,8 @@ class PinManager(QObject):
 
     notice = Signal(str)
     image_copied = Signal()
+    pin_selected = Signal(str)
+    pin_removed = Signal(str)
 
     def __init__(self, parent=None, data_dir: Path | None = None):
         super().__init__(parent)
@@ -525,6 +562,7 @@ class PinManager(QObject):
         window.close_requested.connect(self.remove_pin)
         window.notice.connect(self.notice)
         window.image_copied.connect(self.image_copied)
+        window.selected.connect(self.pin_selected)
         self._pins[pin_id] = window
         self._files[pin_id] = file_name
         if restore:
@@ -550,6 +588,7 @@ class PinManager(QObject):
             except Exception:
                 logger.warning("删除贴图文件失败：%s", file_name, exc_info=True)
         self._save_now()
+        self.pin_removed.emit(pin_id)
 
     def refresh_theme(self) -> None:
         for window in self._pins.values():

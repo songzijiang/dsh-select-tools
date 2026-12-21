@@ -40,6 +40,7 @@ from .records import RecordsWindow
 from .screenshot import ScreenshotOverlay
 from .screenshot_editor import ScreenshotEditor
 from .settings_view import SettingsWindow
+from .subtitles import RealtimeSubtitles
 from .speech import SpeechService
 from .textcapture import SelectionCapture, send_ctrl_c
 from .toolbar import Toolbar
@@ -195,6 +196,8 @@ class SelectionToolsApp(QObject):
         self._copy_payload = None
         # 复制弹窗**当时**抓下来的剪贴板图片（点发送时用它，不再现读剪贴板）
         self._copy_image = None
+        # 当前内联标注是从哪张桌面贴图点开的（再点“钉在桌面”时替换原贴图）
+        self._pin_edit_id: str | None = None
         # 单击划词要等一个"双击窗口"再动手（见 SINGLE_CLICK_DELAY_MS），
         # 否则一次双击会被拆成「单击 + 双击」两次注入。
         self._pending_single: tuple[int, int] | None = None
@@ -255,6 +258,9 @@ class SelectionToolsApp(QObject):
         # 桌面贴图（Pin）与选区 GIF 录制
         self.pin_manager = PinManager(self)
         self.gif_recorder = GifRecorder(self.cfg, self)
+        # 实时翻译字幕（F3）：系统声 / 麦克风 → DeepSeek ASR → 底部中英双语字幕。
+        self.subtitles = RealtimeSubtitles(self.cfg, self)
+        self.subtitles.failed.connect(lambda message: self.toast.pop(message, duration=3000))
         # 朗读（2026-12-10）：Edge 在线语音，按内容自动选语言与音色（见 src/speech.py）。
         # 念完 / 被停掉都会回 reading_changed，翻译结果窗原文旁的喇叭按钮据此切换图标。
         self.speech = SpeechService(self.cfg)
@@ -567,6 +573,7 @@ class SelectionToolsApp(QObject):
         self.gif_recorder.failed.connect(lambda message: self.toast.pop(message, duration=3200))
         self.pin_manager.notice.connect(lambda message: self.toast.pop(message, duration=1600))
         self.pin_manager.image_copied.connect(self._on_pin_image_copied)
+        self.pin_manager.pin_selected.connect(self._on_pin_selected)
 
         self.tray.screenshot.connect(self.start_screenshot)
         self.tray.translate_selection.connect(self.translate_selection)
@@ -600,6 +607,8 @@ class SelectionToolsApp(QObject):
             [
                 ("screenshot", str(self.cfg.get("hotkey", "f1"))),
                 ("translate_selection", str(self.cfg.get("translate_hotkey", "ctrl+alt+t"))),
+                ("pin_clipboard", str(self.cfg.get("pin_hotkey", "f2") or "f2")),
+                ("subtitles", str(self.cfg.get("subtitle_hotkey", "f3") or "f3")),
             ]
         )
         ok = self.hooks.start()
@@ -625,6 +634,7 @@ class SelectionToolsApp(QObject):
             self.toolbar, self.panel, self.records_window,
             self.settings_window, self.hub_window, self.notes_window, self.toast, self.overlay,
             self.desk_widget,
+            self.subtitles.window,
             # 悬浮球（ChatBall 是球 + 面板的组合体，不是 QWidget；它两个都刷）
             self.ball,
         ):
@@ -1524,6 +1534,32 @@ class SelectionToolsApp(QObject):
             self.start_screenshot()
         elif name == "translate_selection":
             self.translate_selection()
+        elif name == "pin_clipboard":
+            self.pin_clipboard_image()
+        elif name == "subtitles":
+            self.subtitles.toggle()
+
+    def pin_clipboard_image(self) -> bool:
+        """F2：把当前剪贴板里的图片钉在桌面（居中，按屏大小自适应）。"""
+        try:
+            image = QApplication.clipboard().image()
+        except Exception:
+            logger.warning("读取剪贴板图片失败", exc_info=True)
+            image = None
+        if image is None or image.isNull():
+            self.toast.pop("剪贴板里没有图片", duration=1800)
+            return False
+        self.toolbar.hide_toolbar()
+        self.panel.hide()
+        try:
+            pin = self.pin_manager.add_pin(image)
+        except Exception as exc:
+            logger.warning("把剪贴板图片钉到桌面失败：%s", exc, exc_info=True)
+            self.toast.pop("钉到桌面失败（见日志）", duration=2200)
+            return False
+        logger.info("F2：剪贴板图片已钉到桌面 %sx%s (%s)", image.width(), image.height(), pin.pin_id)
+        self.toast.pop("已把剪贴板图片钉在桌面", duration=1500)
+        return True
 
     # ------------------------------------------------------------------ 截图
     def start_screenshot(self) -> None:
@@ -1576,6 +1612,7 @@ class SelectionToolsApp(QObject):
         self.records_window.hide()
         self.hub_window.hide()
         self.notes_window.hide()
+        self._pin_edit_id = None
         if not self.overlay.begin():
             self.toast.pop("无法开始截图", duration=1500)
         else:
@@ -1584,6 +1621,7 @@ class SelectionToolsApp(QObject):
 
     def _on_overlay_cancelled(self) -> None:
         self.hooks.set_escape_wanted(False)
+        self._pin_edit_id = None
         logger.info("截图已取消")
 
     def _on_grab_failed(self) -> None:
@@ -1599,6 +1637,14 @@ class SelectionToolsApp(QObject):
         """截图浮层交来的图：记下它在屏幕上的原始范围，再走统一动作分发。"""
         self.hooks.set_escape_wanted(False)
         region = QRect(getattr(self.overlay, "last_region", QRect()))
+        pin_edit_id, self._pin_edit_id = self._pin_edit_id, None
+        if pin_edit_id and action == "pin":
+            # 从贴图进入标注后再点“钉在桌面”：替换原来的那张，别叠出两张。
+            # 其它动作（复制 / 翻译 / 保存…）原贴图保持不动。
+            try:
+                self.pin_manager.remove_pin(pin_edit_id)
+            except Exception:
+                logger.debug("移除被编辑的原贴图失败", exc_info=True)
         self._on_screenshot(pixmap, action, capture_region=region if region.isValid() else None)
 
     def _write_screenshot_clipboard(self, pixmap, toast_text: str | None = None) -> bool:
@@ -1756,11 +1802,40 @@ class SelectionToolsApp(QObject):
         except Exception:
             logger.debug("屏蔽粘贴板图片轮询失败", exc_info=True)
 
+    def _on_pin_selected(self, pin_id: str) -> None:
+        """单击桌面贴图：以贴图为选区进入完整的内联标注工具栏（翻译/记录/绘图/文字）。"""
+        if self._quitting or self._dialog_open or self.overlay.isVisible():
+            return
+        if self.gif_recorder.state != "idle":
+            self.toast.pop("正在录制 GIF，先完成或取消再编辑贴图", duration=2000)
+            return
+        pin = self.pin_manager.get(pin_id)
+        if pin is None or not pin.isVisible():
+            return
+        image = pin.image()
+        if image is None or image.isNull():
+            return
+        self.settings_window.hide()
+        self.records_window.hide()
+        self.hub_window.hide()
+        self.notes_window.hide()
+        self.toolbar.hide_toolbar()
+        self.panel.hide()
+        self._pin_edit_id = pin_id
+        self._dismissed_by_click = False
+        if not self.overlay.begin_for_pin(QRect(pin.geometry()), image):
+            self._pin_edit_id = None
+            self.hooks.set_escape_wanted(False)
+            self.toast.pop("无法进入贴图标注", duration=1800)
+            return
+        self.hooks.set_escape_wanted(True)
+
     def start_gif_recording(self, region) -> None:
         if self.gif_recorder.state != "idle":
             self.toast.pop("已有 GIF 录制在进行中", duration=1600)
             return
         self._ignore_dismiss_until = time.time() + 0.4
+        self._pin_edit_id = None
         self.toolbar.hide_toolbar()
         self.panel.hide()
         if not self.gif_recorder.start(region):
@@ -3073,6 +3148,8 @@ class SelectionToolsApp(QObject):
             "vision_model": self.cfg.get("vision_model"),
             "hotkey": self.cfg.get("hotkey"),
             "translate_hotkey": self.cfg.get("translate_hotkey"),
+            "pin_hotkey": self.cfg.get("pin_hotkey"),
+            "subtitle_hotkey": self.cfg.get("subtitle_hotkey"),
             "cache_size": self.cfg.get("cache_size"),
         }
         workspace_wanted = str(values.get("workspace", "") or "").strip()
@@ -3124,14 +3201,17 @@ class SelectionToolsApp(QObject):
         else:
             self.settings_window.show_banner("设置已保存。", "ok")
 
-        hotkey_changed = old["hotkey"] != self.cfg.get("hotkey") or old["translate_hotkey"] != self.cfg.get(
-            "translate_hotkey"
+        hotkey_changed = any(
+            old[key] != self.cfg.get(key)
+            for key in ("hotkey", "translate_hotkey", "pin_hotkey", "subtitle_hotkey")
         )
         if hotkey_changed:
             rejected = self.hooks.set_hotkeys(
                 [
                     ("screenshot", str(self.cfg.get("hotkey", ""))),
                     ("translate_selection", str(self.cfg.get("translate_hotkey", ""))),
+                    ("pin_clipboard", str(self.cfg.get("pin_hotkey", "f2") or "f2")),
+                    ("subtitles", str(self.cfg.get("subtitle_hotkey", "f3") or "f3")),
                 ]
             )
             if rejected:
@@ -3361,6 +3441,7 @@ class SelectionToolsApp(QObject):
 
         _safe_step("关闭截图编辑器", _close_editor)
         _safe_step("停止 GIF 录制", self.gif_recorder.shutdown)
+        _safe_step("停止实时字幕", self.subtitles.shutdown)
         _safe_step("保存贴图状态", self.pin_manager.shutdown)
         _safe_step("保存配置", self.cfg.save)
         _safe_step("停主题监听", self.theme_watcher.stop)

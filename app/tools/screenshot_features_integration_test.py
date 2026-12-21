@@ -120,6 +120,10 @@ def main() -> int:
           any(name == "screenshot" and spec["key"] == "f1" and not spec["ctrl"] and not spec["alt"]
               for name, spec in controller.hooks._hotkeys),
           str([(n, s["key"]) for n, s in controller.hooks._hotkeys]))
+    keys_registered = {name: spec["key"] for name, spec in controller.hooks._hotkeys}
+    check("应用还注册了 F2 贴剪贴板图片 / F3 实时字幕（均无修饰）",
+          keys_registered.get("pin_clipboard") == "f2"
+          and keys_registered.get("subtitles") == "f3")
 
     # ------------------------------------------------ 原始截图 → 钉桌面
     controller._on_screenshot(pixmap, "pin")
@@ -301,6 +305,85 @@ def main() -> int:
     else:
         check("内联「钉在桌面」窗口几何 = 原截图屏幕位置与大小", False, "未进入内联标注")
     check("原位置钉桌面测试清理完成", controller.pin_manager.count == 0)
+
+    # ------------------------------------------------ 单击桌面贴图：进入可标注的完整工具栏
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    from src import screenshot as screenshot_module
+
+    screen_geo = QGuiApplication.primaryScreen().geometry()
+    fake_bg = QPixmap(screen_geo.size())
+    fake_bg.fill(QColor("#20303f"))
+    orig_grab = screenshot_module.grab_virtual_background
+    screenshot_module.grab_virtual_background = lambda screens, geometry=None, **_kwargs: fake_bg
+    controller.toolbar.hide_toolbar()
+    pin_click = controller.pin_manager.add_pin(pixmap, geometry=origin_region)
+    app.processEvents()
+    QTest.mouseClick(pin_click, Qt.LeftButton, pos=QPoint(20, 20))
+    # 单击要等系统双击间隔才确认（双击仍是关闭），别漏了这层延迟。
+    QTest.qWait(QApplication.doubleClickInterval() + 80)
+    app.processEvents()
+    ed = controller.overlay
+    bar = ed._toolbar
+    check("单击贴图（等过双击判定）进入内联标注 + 完整三行工具栏",
+          ed.isVisible() and ed.is_editing and bar is not None
+          and type(bar).__name__ == "ScreenshotInlineToolbar"
+          and set(bar.action_buttons) == {"translate", "text", "record", "chat",
+                                          "pin", "gif", "save"}
+          and "text" in bar.tool_buttons and "pen" in bar.tool_buttons
+          and controller._pin_edit_id == pin_click.pin_id,
+          f"editing={ed.is_editing} buttons={sorted(getattr(bar, 'action_buttons', {}))}")
+    check("贴图标注底图来自贴图原图（不是屏幕上的悬停边框）",
+          ed._doc is not None and ed._doc.base.width() > 0
+          and ed._doc.base.pixelColor(10, 10).name() != "#20303f",
+          ed._doc.base.pixelColor(10, 10).name() if ed._doc is not None else "无")
+    ed.cancel()
+    app.processEvents()
+    check("取消贴图标注：原贴图保留、编辑来源清空",
+          not ed.isVisible() and controller.pin_manager.count == 1
+          and controller.pin_manager.get(pin_click.pin_id) is pin_click
+          and controller._pin_edit_id is None)
+    QTest.mouseClick(pin_click, Qt.LeftButton, pos=QPoint(20, 20))
+    QTest.qWait(QApplication.doubleClickInterval() + 80)
+    app.processEvents()
+    reentered = controller.overlay.is_editing
+    if reentered and controller.overlay._doc is not None:
+        controller.overlay._doc.add({"type": "rect", "p1": [10, 10], "p2": [80, 60],
+                                     "color": "#ff0000", "width": 3})
+    controller.overlay._finish("pin")
+    app.processEvents()
+    new_pin = controller.pin_manager.pins()[0] if controller.pin_manager.pins() else None
+    check("贴图标注后再点小图钉：替换原贴图（只保留一张，几何不变）",
+          reentered and controller.pin_manager.count == 1 and new_pin is not None
+          and new_pin.pin_id != pin_click.pin_id and new_pin.geometry() == origin_region,
+          f"count={controller.pin_manager.count} new={getattr(new_pin, 'pin_id', None)}")
+    if new_pin is not None:
+        new_pin.keyPressEvent(FakeKey(Qt.Key_Escape))
+        app.processEvents()
+    screenshot_module.grab_virtual_background = orig_grab
+    check("贴图标注测试清理完成", controller.pin_manager.count == 0 and not ed.isVisible())
+
+    # ------------------------------------------------ F2：把当前剪贴板图片钉在桌面
+    controller.toolbar.hide_toolbar()
+    clip_image = pixmap.toImage()
+    QApplication.clipboard().setImage(clip_image)
+    app.processEvents()
+    f2_ok = controller.pin_clipboard_image()
+    app.processEvents()
+    f2_pins = controller.pin_manager.pins()
+    check("F2：当前剪贴板图片钉到桌面（居中、图片尺寸一致）",
+          f2_ok and len(f2_pins) == 1 and f2_pins[0].isVisible()
+          and f2_pins[0].image().size() == clip_image.size(),
+          f"count={len(f2_pins)}")
+    if f2_pins:
+        f2_pins[0].keyPressEvent(FakeKey(Qt.Key_Escape))
+        app.processEvents()
+    QApplication.clipboard().setText("not-an-image")
+    app.processEvents()
+    before_count = controller.pin_manager.count
+    check("F2：剪贴板里不是图片时不创建贴图并返回 False",
+          controller.pin_clipboard_image() is False
+          and controller.pin_manager.count == before_count)
 
     # 内联的「录制 GIF」沿用原区域交给录制器
     gif_calls: list[QRect] = []
