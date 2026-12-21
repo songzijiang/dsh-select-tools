@@ -48,19 +48,20 @@ class Harness:
         self.shell = False
         self.gestures: list[tuple] = []
         self.events: list[tuple] = []
+        self.own = lambda x, y: False
 
     def __enter__(self):
-        self._saved = (input_hooks._own_window_at, input_hooks.shell_surface_at,
-                       input_hooks.user32.WindowFromPoint)
-        input_hooks._own_window_at = lambda x, y: False
+        self._saved = (input_hooks.shell_surface_at,
+                       input_hooks.user32.WindowFromPoint, input_hooks.point_on_own_window)
+        input_hooks.point_on_own_window = lambda x, y: bool(self.own(x, y))
         input_hooks.shell_surface_at = lambda x, y: self.shell
         self._point = lambda x, y: self.press_hwnd  # 默认按下窗口
         input_hooks.user32.WindowFromPoint = lambda _p: self._point(_p.x, _p.y)
         return self
 
     def __exit__(self, *exc):
-        (input_hooks._own_window_at, input_hooks.shell_surface_at,
-         input_hooks.user32.WindowFromPoint) = self._saved
+        (input_hooks.shell_surface_at,
+         input_hooks.user32.WindowFromPoint, input_hooks.point_on_own_window) = self._saved
         return False
 
     def press(self, x: int = 100, y: int = 100) -> None:
@@ -182,6 +183,18 @@ def main() -> int:
     drags = [g for g in h.gestures if g[2] is True]
     check("大幅拖拽判为拖选而非双击", len(drags) == 1 and not doubles,
           f"gestures={h.gestures}")
+
+    # 9. 在自己浮窗里按下、拖到窗外松开（在弹出框里选字拖出边界）：
+    #    不算划词；更不能发 release 让 app 误判“点了外部”把弹窗收起。
+    hooks, h = make()
+    with h:
+        h.own = lambda x, y: x <= 100
+        h.press(100, 100)
+        h.hooks._max_dist = 60
+        h.release(400, 400)
+    check("自身浮窗内按下拖到窗外松手：不触发划词、不发 release（弹窗不会被关）",
+          not h.gestures and not [e for e in h.events if e[0] == "release"],
+          f"gestures={h.gestures} events={h.events}")
 
     print("=" * 74)
     print(f"结果：{'全部通过' if not failures else f'失败 {len(failures)} 项'}")
