@@ -182,7 +182,9 @@ def caldav_settings(cfg=None) -> dict:
         "password": password,
         "calendar": "",
         "tz": tz,
-        "verify": saved.get("caldavRejectUnauthorized", True) is not False,
+        # 面板只保存 webdavRejectUnauthorized 一个 TLS 开关；旧版/手写的
+        # caldavRejectUnauthorized 优先兼容，否则跟随共享开关。
+        "verify": saved.get("caldavRejectUnauthorized", saved.get("webdavRejectUnauthorized", True)) is not False,
     }
 
 
@@ -334,6 +336,7 @@ def set_todo_done(cfg, index: int, done: bool, expect: str = "") -> dict:
         raise HubError(f"待办文件不存在：{path}")
     # utf-8-sig：带 BOM 的文件用 utf-8 读会让首行以 \ufeff 开头，TASK_RE 匹配不上，
     # 于是第一条任务在面板里"凭空消失"、勾不到。todo.mjs 的 splitEol 处理的是同一件事。
+    had_bom = path.read_bytes()[:3] == b"\xef\xbb\xbf"
     raw = path.read_text(encoding="utf-8-sig", errors="replace")
     eol = "\r\n" if "\r\n" in raw else "\n"
     lines = raw.replace("\r\n", "\n").split("\n")
@@ -352,7 +355,7 @@ def set_todo_done(cfg, index: int, done: bool, expect: str = "") -> dict:
     lines[line_no] = (f"{match.group(1)}{match.group(2)}{match.group(3)}"
                       f"[{mark}]{match.group(5)}{match.group(6)}")
     tmp = _tmp_path(path)
-    tmp.write_text(eol.join(lines), encoding="utf-8")
+    tmp.write_text(("\ufeff" if had_bom else "") + eol.join(lines), encoding="utf-8")
     tmp.replace(path)
     logger.info("待办 #%s 标记%s（len=%d）", index, "完成" if done else "未完成", len(current))
     return {"file": str(path), "index": int(index), "text": current, "done": bool(done),
@@ -414,11 +417,12 @@ def save_todo_text(cfg, text: str, *, expect_sig: EditSig | None = None) -> dict
     store = hub_store(cfg)
     rel = store["todo_file"]
     path = todo_path(cfg, store)
+    had_bom = path.exists() and path.read_bytes()[:3] == b"\xef\xbb\xbf"
     if expect_sig is not None and file_sig(path) != tuple(expect_sig):
         raise HubError("待办文件已经被别处改过，先点刷新看看再改（不然会覆盖掉新加的任务）")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _tmp_path(path)
-    tmp.write_text(body, encoding="utf-8")
+    tmp.write_text(("\ufeff" if had_bom else "") + body, encoding="utf-8")
     tmp.replace(path)
     logger.info("编辑保存 -> 待办：%s（%d 字）", path, len(body))
     return {"file": str(path), "backend": store["backend"],
@@ -442,7 +446,8 @@ def add_todo(cfg, text: str, *, position: str = "end") -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
     line = f"- [ ] {value}"
     if path.exists():
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        had_bom = path.read_bytes()[:3] == b"\xef\xbb\xbf"
+        raw = path.read_text(encoding="utf-8-sig", errors="replace")
         eol = "\r\n" if "\r\n" in raw else "\n"
         lines = raw.replace("\r\n", "\n").split("\n")
         task_lines = [i for i, one in enumerate(lines) if TASK_RE.match(one)]
@@ -457,7 +462,7 @@ def add_todo(cfg, text: str, *, position: str = "end") -> dict:
             lines.insert(at, line)
         if lines and lines[-1].strip():
             lines.append("")
-        body = eol.join(lines)
+        body = ("\ufeff" if had_bom else "") + eol.join(lines)
     else:
         body = line + "\n"
     tmp = _tmp_path(path)
@@ -478,7 +483,13 @@ def favorites_dir(cfg=None, store: dict | None = None) -> Path:
 def _sanitize_name(title: str) -> str:
     value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", _clean(title))
     value = re.sub(r"\s+", " ", value).strip().rstrip(". ")
-    return (value or "未命名收藏")[:80]
+    if not value:
+        value = "未命名收藏"
+    # Windows 保留设备名（CON / NUL / COM1…）不能直接作文件名：与 Node 侧
+    # favorites.mjs 的 sanitizeFileName 一致，前置下划线并保持 80 字上限。
+    if re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", value, re.I):
+        value = ("_" + value)[:80]
+    return value[:80]
 
 
 def _favorite_stamp(now: datetime | None = None) -> str:
@@ -552,16 +563,20 @@ def save_favorite_text(cfg, path: str | Path, text: str, *,
                        expect_sig: EditSig | None = None) -> dict:
     """覆盖一条收藏的全文（右侧编辑态用）。
 
-    只接受存储根目录里的文件（拒绝越界路径）；写完同样推给 WebDAV。
+    只接受收藏目录里的 .md 文件（拒绝越界/改到待办等其它文件）；写完同样推给 WebDAV。
     ``expect_sig`` 与待办一致：文件被别处改过就不覆盖。
     """
     store = hub_store(cfg)
-    root = _require_root(store)
+    # 只允许改收藏目录里的 .md 文件；以前只校验在存储根目录内，待办文件或
+    # Obsidian vault 里的任意文件都能被这条路径覆盖。
+    root = favorites_dir(cfg, store)
     target = Path(path)
     try:
         rel = target.resolve().relative_to(root.resolve()).as_posix()
     except Exception:
-        raise HubError(f"这条收藏不在存储根目录里：{path}")
+        raise HubError(f"这条收藏不在收藏目录里：{path}")
+    if target.suffix.lower() != ".md":
+        raise HubError(f"只能编辑 Markdown 收藏：{path}")
     resolved = _resolve_inside(root, rel)
     if not resolved.exists():
         raise HubError(f"收藏文件不在了：{rel}")
@@ -574,8 +589,9 @@ def save_favorite_text(cfg, path: str | Path, text: str, *,
     tmp.write_text(body, encoding="utf-8")
     tmp.replace(resolved)
     logger.info("编辑保存 -> 收藏：%s（%d 字）", resolved, len(body))
+    sync_rel = resolved.resolve().relative_to(_require_root(store).resolve()).as_posix()
     return {"path": str(resolved), "backend": store["backend"],
-            "sync": _request_push(store, rel)}
+            "sync": _request_push(store, sync_rel)}
 
 
 def _walk_md(root: Path, skip: set[str], depth: int) -> Iterable[Path]:

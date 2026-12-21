@@ -125,6 +125,16 @@ def main() -> int:
               " / ".join(top_lines))
         check("待办：position=top 不挪动文件标题", top_lines[0] == "# 收件箱")
 
+        # 带 BOM 的待办：首行任务必须认出来，position=top 插到第一条任务前，且保留 BOM。
+        bom_todo = "- [ ] 旧任务一\n- [ ] 旧任务二\n"
+        todo_path.write_bytes(b"\xef\xbb\xbf" + bom_todo.encode("utf-8"))
+        hub.add_todo(cfg, "BOM 新任务", position="top")
+        bom_after = todo_path.read_bytes()
+        check("待办：带 BOM 文件不改写字节序标记", bom_after.startswith(b"\xef\xbb\xbf"))
+        bom_lines = [line for line in bom_after.decode("utf-8-sig").replace("\r\n", "\n").split("\n") if line.strip()]
+        check("待办：带 BOM 时 position=top 插在第一条任务之前",
+              bom_lines.index("- [ ] BOM 新任务") < bom_lines.index("- [ ] 旧任务一"), " / ".join(bom_lines))
+
         empty = hub.read_todos(cfg)
         todo_path.unlink()
         empty = hub.read_todos(cfg)
@@ -147,6 +157,10 @@ def main() -> int:
         favorites = hub.read_favorites(cfg)
         check("收藏：列表条数", favorites["total"] == 2, str(favorites["total"]))
         check("收藏：按修改时间倒序", favorites["items"][0]["title"] == "测试标题")
+        reserved = hub.create_favorite(cfg, "CON", "Windows 保留设备名")
+        check("收藏：Windows 保留设备名安全化",
+              "_CON" in Path(reserved["path"]).name and Path(reserved["path"]).exists(),
+              Path(reserved["path"]).name)
 
         # ---------------------------------------------------------------- 日历 ICS
         ics = hub.build_event_ics(
@@ -290,6 +304,14 @@ def main() -> int:
             check("编辑：拒绝存储根目录外的收藏", False)
         except hub.HubError:
             check("编辑：拒绝存储根目录外的收藏", True)
+        todo_file_now = Path(hub.todo_path({}))
+        todo_before = todo_file_now.read_bytes()
+        try:
+            hub.save_favorite_text({}, todo_file_now, "覆盖待办")
+            check("编辑：收藏编辑不能改到收藏目录之外的待办文件", False)
+        except hub.HubError:
+            check("编辑：收藏编辑不能改到收藏目录之外的待办文件", True)
+        check("编辑：被拒绝的待办文件内容未变", todo_file_now.read_bytes() == todo_before)
         try:
             hub.save_favorite_text({}, favorite, "x", expect_sig=(1, 1))
             check("编辑：收藏签名不符时拒绝", False)

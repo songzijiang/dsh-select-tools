@@ -104,7 +104,9 @@ def build_helper_script(dry_run: bool = False) -> str:
     name = DRY_RUN_PROCESS_NAME if dry_run else DSH_PROCESS_NAME
     fallback = str(Path(config.DATA_DIR) / "__dsh-control-dry-run__.exe") if dry_run else str(DEFAULT_EXE)
     lock = str(Path(config.DATA_DIR) / "__dsh-control-dry-run__.lock") if dry_run else str(lock_file())
-    template = TEMPLATE_PATH.read_text(encoding="utf-8")
+    # 模板资产自身带 BOM（为了能直接被 PowerShell 5.1 读）；读入时剥掉，
+    # 落盘给执行器时再统一以 utf-8-sig 写回，内存里的脚本文本始终从 param( 开始。
+    template = TEMPLATE_PATH.read_text(encoding="utf-8-sig")
     return (
         template
         .replace("@@LOG@@", _ps_single_quote_escape(str(log_path())))
@@ -170,7 +172,9 @@ def request(action: str, dry_run: bool = False) -> tuple[bool, str]:
     target = script_path()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(build_helper_script(dry_run=dry_run), encoding="utf-8")
+        # PowerShell 5.1 对无 BOM 的 UTF-8 脚本按系统 ANSI 解码，含中文的注释/字符串
+        # 会解析失败；写 BOM 才能让回退到 Windows PowerShell 5.1 的机器正常执行。
+        target.write_text(build_helper_script(dry_run=dry_run), encoding="utf-8-sig")
     except Exception as exc:
         logger.warning("写 DSH 控制脚本失败：%s", exc)
         return False, f"准备退出脚本失败：{exc}"

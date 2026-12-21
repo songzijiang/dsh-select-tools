@@ -95,6 +95,11 @@ def _win32_monitor_rects() -> list[tuple]:
         from ctypes import wintypes
 
         user32 = ctypes.WinDLL("user32", use_last_error=True)
+        # 64 位下 HMONITOR 是指针宽度：不声明 argtypes 会被当成 c_int 截断高 32 位，
+        # GetMonitorInfoW 调用失败或抛 OverflowError（被下面的 except 吞掉 → 静默退回错误布局）。
+        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        user32.EnumDisplayMonitors.restype = wintypes.BOOL
 
         class _MonitorInfoExW(ctypes.Structure):
             _fields_ = [

@@ -143,9 +143,10 @@ class _Helper:
         path = Path(config.DATA_DIR) / "uia-helper.ps1"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            current = path.read_text(encoding="utf-8") if path.exists() else ""
+            current = path.read_text(encoding="utf-8-sig") if path.exists() else ""
             if current != _PS_SCRIPT:
-                path.write_text(_PS_SCRIPT, encoding="utf-8")
+                # PowerShell 5.1 需要 BOM 才能正确解码脚本里的中文。
+                path.write_text(_PS_SCRIPT, encoding="utf-8-sig")
         except Exception as exc:
             self.last_error = f"写入取词助手脚本失败：{exc!r}"
             return None

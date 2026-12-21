@@ -44,6 +44,7 @@ OUTPUT_ACTIONS: list[tuple[str, str, str, bool]] = [
 ]
 #: 工具栏上用短文案，图标 / 名称与截图编辑器里的 TOOLS 一一对应。
 TOOL_LABELS: dict[str, str] = {
+    "select": "选择",
     "rect": "矩形",
     "ellipse": "椭圆",
     "arrow": "箭头",

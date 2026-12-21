@@ -97,8 +97,8 @@ def main() -> int:
     toolbar.show_for_copy_payload("files", 3000, 600)
     app.processEvents()
     audit("复制弹窗")
-    check("复制弹窗：只剩「联系大肥鱼」",
-          [c.label for c in toolbar._buttons if c.isVisible()] == ["联系大肥鱼"],
+    check("复制弹窗：只剩「发给 DSH」",
+          [c.label for c in toolbar._buttons if c.isVisible()] == ["发给 DSH"],
           str([c.label for c in toolbar._buttons if c.isVisible()]))
     check("复制弹窗：窗口跟着缩回自己的宽度（不是沿用上一轮的宽度）",
           toolbar.width() < normal_width - 100,

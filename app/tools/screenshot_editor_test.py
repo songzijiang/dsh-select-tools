@@ -153,7 +153,7 @@ def main() -> int:
     editor = ScreenshotEditor(pixmap)
     editor.show()
     app.processEvents()
-    check("编辑器创建成功、8 个标注工具", len(editor._tool_buttons) == 8, str(list(editor._tool_buttons)))
+    check("编辑器创建成功、9 个标注工具（含选择）", len(editor._tool_buttons) == 9, str(list(editor._tool_buttons)))
     canvas = editor.canvas
     check("画布等比适配屏幕", 0.05 <= canvas.scale <= 1.0 and canvas.width() > 0 and canvas.height() > 0,
           f"scale={canvas.scale:.2f} {canvas.width()}x{canvas.height()}")

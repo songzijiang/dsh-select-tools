@@ -87,6 +87,16 @@ def main() -> int:
 
     styles.apply_theme("dark")
 
+    def wait_text_edit(canvas, ms: int = 1200):
+        """已选文字「再点一次改字」会等过双击窗口；测试里等它出现。"""
+        deadline = time.monotonic() + ms / 1000.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if canvas._text_edit is not None:
+                return canvas._text_edit
+            time.sleep(0.01)
+        return canvas._text_edit
+
     # ============================================================ A. 工具栏排版
     bar = ScreenshotInlineToolbar()
     bar.show()
@@ -614,7 +624,7 @@ def main() -> int:
     canvas.mousePressEvent(FakeMouse(p_first))
     canvas.mouseReleaseEvent(FakeMouse(p_first))
     app.processEvents()
-    edit = canvas._text_edit
+    edit = wait_text_edit(canvas)
     check("再点已选中的文字：打开预填原文的改字框",
           edit is not None and edit.text() == "原文")
     if edit is not None:
@@ -685,7 +695,7 @@ def main() -> int:
     canvas.mousePressEvent(FakeMouse(p1))
     canvas.mouseReleaseEvent(FakeMouse(p1))
     app.processEvents()
-    edit = canvas._text_edit
+    edit = wait_text_edit(canvas)
     check("再点已选中的文字进入改字", edit is not None and edit.text() == "修改后的长文字")
     old_text, old_size = first["text"], first["size"]
     if edit is not None:
@@ -704,7 +714,7 @@ def main() -> int:
     canvas.mousePressEvent(FakeMouse(p1))
     canvas.mouseReleaseEvent(FakeMouse(p1))
     app.processEvents()
-    edit = canvas._text_edit
+    edit = wait_text_edit(canvas)
     if edit is not None:
         edit.setText("")
         QTest.keyClick(edit, Qt.Key_Return)
@@ -789,17 +799,44 @@ def main() -> int:
     app.processEvents()
     QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, pt)
     app.processEvents()
+    check("真实鼠标：双击已有文字 = 复制图片并关闭，不弹改字框",
+          len(captured) == 1 and captured[0][1] == "copy"
+          and canvas._text_edit is None and not overlay.isVisible(),
+          f"caps={[(p.width(), a) for p, a in captured]} edit={canvas._text_edit is not None}")
+    overlay.cancel()
+    app.processEvents()
+
+    # 单选后再点一次（慢于双击窗口）仍然进入改字；改字时点空白只提交不新建
+    overlay, captured, cancelled, gifs = make_overlay()
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["text"].click()
+    app.processEvents()
+    canvas.mousePressEvent(FakeMouse(canvas_point(canvas, 40, 40)))
+    app.processEvents()
     edit = canvas._text_edit
-    check("真实鼠标：双击已有文字打开改字框（预填原文）",
-          edit is not None and edit.text() == "双击改字")
     if edit is not None:
-        edit.setText("双击改字2")
+        edit.setText("改字测试")
+        QTest.keyClick(edit, Qt.Key_Return)
+        app.processEvents()
+    op2 = doc.ops[0]
+    p2 = canvas_point(canvas, op2["x"] + 10, op2["y"] + 10)
+    canvas.mousePressEvent(FakeMouse(p2))
+    canvas.mouseReleaseEvent(FakeMouse(p2))
+    app.processEvents()
+    canvas.mousePressEvent(FakeMouse(p2))
+    canvas.mouseReleaseEvent(FakeMouse(p2))
+    edit = wait_text_edit(canvas)
+    check("慢速再点已选中的文字进入改字（双击窗口之后）",
+          edit is not None and edit.text() == "改字测试")
+    if edit is not None:
+        edit.setText("改字测试2")
         QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, QPoint(300, 250))
         app.processEvents()
     check("改字时点空白只提交文字、不立刻新建第二条",
           canvas._text_edit is None and len(doc.ops) == 1
-          and doc.ops[0].get("text") == "双击改字2"
-          and canvas._selected_text is doc.ops[0])
+          and doc.ops[0].get("text") == "改字测试2")
     QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, QPoint(300, 250))
     app.processEvents()
     check("提交后下一次点击空白才新建文字",
@@ -824,6 +861,86 @@ def main() -> int:
     check("画布上双击：复制并关闭（内联流程）",
           len(captured) == 1 and captured[0][1] == "copy"
           and not overlay.isVisible() and overlay._canvas is None and overlay._toolbar is None)
+
+    # ---- B6b. 文字工具双击空画布 = 复制图片（不再先弹出文字框卡住双击）
+    overlay, captured, cancelled, gifs = make_overlay()
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["text"].click()
+    app.processEvents()
+    pt = canvas_point(canvas, 80, 80)
+    canvas.mousePressEvent(FakeMouse(pt))
+    canvas.mouseReleaseEvent(FakeMouse(pt))
+    app.processEvents()
+    edit = canvas._text_edit
+    check("文字工具单击仍打开内联文字框", edit is not None)
+    if edit is not None:
+        QTest.mouseDClick(edit, Qt.LeftButton, Qt.NoModifier, QPoint(10, 10))
+        app.processEvents()
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and len(captured) == 0:
+        app.processEvents()
+        time.sleep(0.01)
+    check("文字工具下双击空画布：复制图片并关闭，不留下空文字框",
+          len(captured) == 1 and captured[0][1] == "copy"
+          and not overlay.isVisible() and len(doc.ops) == 0,
+          f"caps={[(p.width(), a) for p, a in captured]} ops={len(doc.ops)}")
+
+    # ---- B6c. 选择工具：图形可点选、拖动、拖角缩放、改色/粗细、Delete 删除，全部可撤销
+    overlay, captured, cancelled, gifs = make_overlay()
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["rect"].click()
+    app.processEvents()
+    canvas.mousePressEvent(FakeMouse(canvas_point(canvas, 40, 40)))
+    canvas.mouseMoveEvent(FakeMouse(canvas_point(canvas, 120, 100)))
+    canvas.mouseReleaseEvent(FakeMouse(canvas_point(canvas, 120, 100)))
+    app.processEvents()
+    check("选择工具前置：矩形已绘制", len(doc.ops) == 1 and doc.ops[0].get("type") == "rect")
+    rect_op = doc.ops[0]
+    toolbar.tool_buttons["select"].click()
+    app.processEvents()
+    center = canvas_point(canvas, 80, 70)
+    canvas.mousePressEvent(FakeMouse(center))
+    canvas.mouseReleaseEvent(FakeMouse(center))
+    app.processEvents()
+    check("选择工具：点矩形选中它", canvas._selected_shape is rect_op)
+    canvas.mousePressEvent(FakeMouse(center))
+    canvas.mouseMoveEvent(FakeMouse(QPointF(center.x() + 20, center.y() + 10)))
+    canvas.mouseReleaseEvent(FakeMouse(QPointF(center.x() + 20, center.y() + 10)))
+    app.processEvents()
+    kx = 20.0 / max(1e-6, canvas._sx())
+    ky = 10.0 / max(1e-6, canvas._sy())
+    check("选择工具：拖动矩形平移（底图像素同步）",
+          abs(rect_op["p1"][0] - (40 + kx)) < 0.02 and abs(rect_op["p1"][1] - (40 + ky)) < 0.02
+          and abs(rect_op["p2"][0] - (120 + kx)) < 0.02 and abs(rect_op["p2"][1] - (100 + ky)) < 0.02,
+          str(rect_op))
+    corner = canvas_point(canvas, rect_op["p2"][0], rect_op["p2"][1])
+    new_corner = canvas_point(canvas, rect_op["p2"][0] + 25, rect_op["p2"][1] + 15)
+    canvas.mousePressEvent(FakeMouse(corner))
+    canvas.mouseMoveEvent(FakeMouse(new_corner))
+    canvas.mouseReleaseEvent(FakeMouse(new_corner))
+    app.processEvents()
+    check("选择工具：拖右下角控制点缩放矩形",
+          abs(rect_op["p1"][0] - (40 + kx)) < 0.02 and abs(rect_op["p1"][1] - (40 + ky)) < 0.02
+          and abs(rect_op["p2"][0] - (120 + kx + 25)) < 0.02 and abs(rect_op["p2"][1] - (100 + ky + 15)) < 0.02,
+          str(rect_op))
+    toolbar.swatches["#0a84ff"].click()
+    app.processEvents()
+    toolbar.width_spin.setValue(6)
+    app.processEvents()
+    check("选择工具：选中矩形后改色 / 粗细直接生效",
+          rect_op.get("color") == "#0a84ff" and rect_op.get("width") == 6, str(rect_op))
+    canvas.keyPressEvent(FakeKey(Qt.Key_Delete))
+    app.processEvents()
+    check("选择工具：Delete 删除选中的矩形", len(doc.ops) == 0 and canvas._selected_shape is None)
+    canvas.undo()
+    app.processEvents()
+    check("选择工具：删除可撤销找回", len(doc.ops) == 1 and doc.ops[0].get("type") == "rect")
+    overlay.cancel()
+    app.processEvents()
 
     # ---- B7. 快捷键 Ctrl+C / Ctrl+S / Enter / Esc
     for key, mods, expected_action in (

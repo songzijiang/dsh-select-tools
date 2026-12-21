@@ -29,5 +29,10 @@ jobs:
       - name: Use npm with Trusted Publishing support
         run: npm install -g npm@^11.19.0
 
+      - name: Run Node self-tests
+        run: |
+          node tools/selftest.mjs
+          node tools/contract-test.mjs
+
       - name: Publish
         run: npm publish --provenance --access public

@@ -11,7 +11,7 @@ import math
 import time
 from copy import deepcopy
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -43,6 +43,7 @@ from .utils import logger
 
 #: (动作名, 按钮文字, 提示)
 TOOLS: list[tuple[str, str, str]] = [
+    ("select", "↖ 选择", "选择：点选标注后拖动移动，拖角/端点缩放；Delete 删除，改色/粗细即时生效"),
     ("rect", "▭ 矩形", "矩形：拖动绘制"),
     ("ellipse", "◯ 椭圆", "椭圆：拖动绘制"),
     ("arrow", "↗ 箭头", "箭头：从起点拖向终点"),
@@ -88,6 +89,108 @@ def _op_rect_f(op: dict) -> QRectF:
 
 def _op_rect(op: dict) -> QRect:
     return _op_rect_f(op).toAlignedRect()
+
+
+def _op_bounds(op: dict) -> QRectF:
+    """任意标注在底图坐标里的包围盒（文字用实际排版尺寸，画笔按点集范围）。"""
+    kind = str(op.get("type") or "")
+    if kind == "text":
+        return _text_rect_for(op)
+    if kind == "step":
+        radius = float(op.get("radius", 12.0))
+        cx, cy = float(op.get("x", 0.0)), float(op.get("y", 0.0))
+        return QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+    if kind in ("pen", "highlight"):
+        points = op.get("points") or []
+        if not points:
+            return QRectF()
+        xs = [float(point[0]) for point in points]
+        ys = [float(point[1]) for point in points]
+        half = max(1.0, float(op.get("width", DEFAULT_WIDTH))) / 2.0
+        return QRectF(min(xs) - half, min(ys) - half,
+                      max(xs) - min(xs) + half * 2.0, max(ys) - min(ys) + half * 2.0)
+    return _op_rect_f(op)
+
+
+def _point_segment_distance(point: QPointF, a: QPointF, b: QPointF) -> float:
+    vx, vy = b.x() - a.x(), b.y() - a.y()
+    if vx == 0.0 and vy == 0.0:
+        return math.hypot(point.x() - a.x(), point.y() - a.y())
+    t = ((point.x() - a.x()) * vx + (point.y() - a.y()) * vy) / (vx * vx + vy * vy)
+    t = max(0.0, min(1.0, t))
+    return math.hypot(point.x() - (a.x() + t * vx), point.y() - (a.y() + t * vy))
+
+
+def _op_hit(op: dict, pos: QPointF) -> bool:
+    """点击位置是否落在标注上（选择工具用；文字可直接选中/拖动，改字仍走文字工具）。"""
+    kind = str(op.get("type") or "")
+    width = max(1.0, float(op.get("width", DEFAULT_WIDTH)))
+    if kind == "text":
+        pad = max(4.0, min(12.0, float(op.get("size", 24)) * 0.15))
+        return _text_rect_for(op).adjusted(-pad, -pad, pad, pad).contains(pos)
+    if kind == "step":
+        return _op_bounds(op).adjusted(-4.0, -4.0, 4.0, 4.0).contains(pos)
+    if kind == "arrow":
+        a = QPointF(float(op["p1"][0]), float(op["p1"][1]))
+        b = QPointF(float(op["p2"][0]), float(op["p2"][1]))
+        return _point_segment_distance(pos, a, b) <= max(7.0, width / 2.0 + 5.0)
+    if kind in ("pen", "highlight"):
+        points = [QPointF(float(p[0]), float(p[1])) for p in (op.get("points") or [])]
+        if not points:
+            return False
+        pad = max(7.0, width / 2.0 + 4.0)
+        if len(points) == 1:
+            return math.hypot(pos.x() - points[0].x(), pos.y() - points[0].y()) <= pad
+        return any(_point_segment_distance(pos, points[i], points[i + 1]) <= pad
+                   for i in range(len(points) - 1))
+    pad = max(4.0, width + 2.0)
+    return _op_rect_f(op).adjusted(-pad, -pad, pad, pad).contains(pos)
+
+
+def _op_handles(op: dict) -> list[QPointF]:
+    """可拖动控制点（底图坐标）：矩形的四个角、箭头的两个端点。"""
+    kind = str(op.get("type") or "")
+    if kind == "arrow":
+        return [QPointF(float(op["p1"][0]), float(op["p1"][1])),
+                QPointF(float(op["p2"][0]), float(op["p2"][1]))]
+    if kind in ("rect", "ellipse", "mosaic"):
+        rect = _op_rect_f(op)
+        return [rect.topLeft(), rect.topRight(), rect.bottomRight(), rect.bottomLeft()]
+    return []
+
+
+def _op_move_by(op: dict, dx: float, dy: float) -> None:
+    kind = str(op.get("type") or "")
+    if kind in ("pen", "highlight"):
+        for point in op.get("points") or []:
+            point[0] = float(point[0]) + dx
+            point[1] = float(point[1]) + dy
+        return
+    if kind in ("text", "step"):
+        op["x"] = float(op.get("x", 0.0)) + dx
+        op["y"] = float(op.get("y", 0.0)) + dy
+        return
+    if "p1" in op and "p2" in op:
+        op["p1"] = [float(op["p1"][0]) + dx, float(op["p1"][1]) + dy]
+        op["p2"] = [float(op["p2"][0]) + dx, float(op["p2"][1]) + dy]
+
+
+def _op_resize_to(op: dict, handle: int, pos: QPointF) -> None:
+    """把控制点拖到 pos：矩形/椭圆/马赛克改对角点，箭头改某一端。"""
+    kind = str(op.get("type") or "")
+    if kind == "arrow":
+        key = "p1" if handle == 0 else "p2"
+        op[key] = [pos.x(), pos.y()]
+        return
+    if kind not in ("rect", "ellipse", "mosaic"):
+        return
+    rect = _op_rect_f(op)
+    corners = [rect.topLeft(), rect.topRight(), rect.bottomRight(), rect.bottomLeft()]
+    if not 0 <= handle < 4:
+        return
+    fixed = corners[(handle + 2) % 4]
+    op["p1"] = [fixed.x(), fixed.y()]
+    op["p2"] = [pos.x(), pos.y()]
 
 
 def _apply_mosaic(image: QImage, rect: QRect, block: int) -> None:
@@ -295,6 +398,21 @@ class _InlineText(QLineEdit):
     """画布上的文字输入框：Esc 取消，Enter 提交。"""
 
     cancelled = Signal()
+    #: 在「新建的空文字框」里双击：按整个编辑器的约定视为复制图片。
+    copy_requested = Signal()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        #: 只在「文字工具刚点开的空框」上启用；已有文字的改字框仍保留系统选词。
+        self.copy_on_double_click = False
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        if (event.button() == Qt.LeftButton and self.copy_on_double_click
+                and self.text().strip() == ""):
+            self.copy_requested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event):  # noqa: N802
         key = event.key()
@@ -343,6 +461,18 @@ class AnnotationCanvas(QWidget):
         self._text_drag_press: QPointF | None = None
         self._text_drag_moved = False
         self._text_press_was_selected = False
+        #: 选择工具选中的图形（任意类型的标注）。拖动 / 缩放都基于按下时的原始快照。
+        self._selected_shape: dict | None = None
+        self._shape_drag_mode: str | None = None  # 'move' | 'resize'
+        self._shape_drag_handle: int | None = None
+        self._shape_drag_press: QPointF | None = None
+        self._shape_drag_origin: dict | None = None
+        self._shape_drag_moved = False
+        #: 已选中的文字「再点一次改字」延后到双击窗口之后：这样快速双击仍归「复制图片」。
+        self._pending_edit_op: dict | None = None
+        self._edit_open_timer = QTimer(self)
+        self._edit_open_timer.setSingleShot(True)
+        self._edit_open_timer.timeout.connect(self._open_pending_text_edit)
         #: 改字框失焦会自动提交；触发失焦的那一下点击不应顺手再新建一条文字。
         self._suppress_canvas_press_until = 0.0
         #: 正在改已有文字时，画布暂时画“去掉这条文字”的底图（不动 doc.cache，
@@ -379,14 +509,21 @@ class AnnotationCanvas(QWidget):
     # ------------------------------------------------------------- 工具
     def set_tool(self, tool: str) -> None:
         self.commit_text()
+        self._cancel_pending_text_edit()
         self._draft = None
         self.tool = tool
         if tool != "text":
             self._selected_text = None
+        if tool != "select":
+            self._selected_shape = None
         self._text_drag_op = None
         self._text_drag_press = None
         self._text_drag_moved = False
-        self.setCursor(Qt.IBeamCursor if tool == "text" else Qt.CrossCursor)
+        self._shape_drag_mode = None
+        self._shape_drag_press = None
+        self._shape_drag_origin = None
+        self._shape_drag_moved = False
+        self.setCursor(Qt.IBeamCursor if tool == "text" else Qt.ArrowCursor if tool == "select" else Qt.CrossCursor)
         self.update()
 
     @staticmethod
@@ -409,6 +546,65 @@ class AnnotationCanvas(QWidget):
         self.width_value = self._text_style_width(op)
         self.style_sync.emit(self.width_value, self.color)
 
+    def _sync_style_from_op(self, op: dict) -> None:
+        if str(op.get("type") or "") == "text":
+            self._sync_style_from_text(op)
+            return
+        self.color = str(op.get("color") or DEFAULT_COLOR)
+        self.width_value = max(1, min(24, int(round(float(op.get("width", DEFAULT_WIDTH))))))
+        self.style_sync.emit(self.width_value, self.color)
+
+    def _cancel_pending_text_edit(self) -> None:
+        self._edit_open_timer.stop()
+        self._pending_edit_op = None
+
+    def _schedule_text_edit(self, op: dict) -> None:
+        """「再点一次已选中的文字才改字」：等过双击窗口，避免把双击复制抢成改字。"""
+        self._pending_edit_op = op
+        delay = max(220, int(QApplication.doubleClickInterval()) + 30)
+        self._edit_open_timer.start(delay)
+
+    def _open_pending_text_edit(self) -> None:
+        op = self._pending_edit_op
+        self._pending_edit_op = None
+        if op is None or not self._has_op(op) or self.tool != "text" or self._text_edit is not None:
+            return
+        self._begin_text(QPointF(float(op.get("x", 0.0)), float(op.get("y", 0.0))), op=op)
+
+    def _on_text_edit_copy_requested(self) -> None:
+        """新建的空文字框里双击：撤掉空框并按双击复制处理（已有文字改字时保留选词）。"""
+        meta = self._text_meta or {}
+        if meta.get("op") is not None or self._text_edit is None or self._text_edit.text().strip() != "":
+            return
+        self._cancel_text()
+        self._pending_double_copy = True
+        self._press_widget = None
+        self._press_img = None
+        # 让双击后的那次鼠标抬起先结束，再复制关窗，避免抬起穿透到下层窗口。
+        QTimer.singleShot(60, self._copy_if_pending)
+
+    def _copy_if_pending(self) -> None:
+        if self._pending_double_copy and self._draft is None:
+            self._pending_double_copy = False
+            try:
+                self.copy_requested.emit()
+            except RuntimeError:
+                pass
+
+    def _shape_at(self, image_pos: QPointF) -> dict | None:
+        for op in reversed(self.doc.ops):
+            if _op_hit(op, image_pos):
+                return op
+        return None
+
+    def _shape_handle_at(self, op: dict, widget_pos: QPointF) -> int | None:
+        sx, sy = self._sx(), self._sy()
+        for index, point in enumerate(_op_handles(op)):
+            hx, hy = point.x() * sx, point.y() * sy
+            if abs(widget_pos.x() - hx) <= 8.0 and abs(widget_pos.y() - hy) <= 8.0:
+                return index
+        return None
+
     def set_color(self, color: str) -> None:
         self.color = str(color or DEFAULT_COLOR)
         meta = self._text_meta
@@ -418,7 +614,7 @@ class AnnotationCanvas(QWidget):
             meta["color"] = self.color
             edit.setStyleSheet(self._text_edit_style(self.color))
             return
-        op = self._selected_text
+        op = self._selected_text if self._has_op(self._selected_text) else self._selected_shape
         if self._has_op(op) and str(op.get("color") or "") != self.color:
             self.doc.checkpoint()
             op["color"] = self.color
@@ -440,13 +636,24 @@ class AnnotationCanvas(QWidget):
             edit.setFont(font)
             self._resize_text_edit()
             return
-        op = self._selected_text
+        op = self._selected_text if self._has_op(self._selected_text) else self._selected_shape
         if self._has_op(op):
-            size = max(16, int(round(16 + self.width_value * 3)))
-            if op.get("size") != size or op.get("width") != self.width_value:
+            if str(op.get("type") or "") == "text":
+                size = max(16, int(round(16 + self.width_value * 3)))
+                if op.get("size") != size or op.get("width") != self.width_value:
+                    self.doc.checkpoint()
+                    op["size"] = size
+                    op["width"] = self.width_value
+                    self.doc.rebuild()
+                    self.changed.emit()
+                    self.update()
+            elif op.get("width") != self.width_value or (
+                    str(op.get("type") or "") == "mosaic"
+                    and op.get("block") != max(4, int(self.width_value * 4))):
                 self.doc.checkpoint()
-                op["size"] = size
                 op["width"] = self.width_value
+                if str(op.get("type") or "") == "mosaic":
+                    op["block"] = max(4, int(self.width_value * 4))
                 self.doc.rebuild()
                 self.changed.emit()
                 self.update()
@@ -487,6 +694,19 @@ class AnnotationCanvas(QWidget):
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(box, 3.0, 3.0)
+        selected_shape = self._selected_shape
+        if self._text_edit is None and self._has_op(selected_shape):
+            rect = _op_bounds(selected_shape).adjusted(-4.0, -4.0, 4.0, 4.0)
+            sx, sy = self._sx(), self._sy()
+            box = QRectF(rect.x() * sx, rect.y() * sy, rect.width() * sx, rect.height() * sy)
+            painter.setPen(QPen(QColor(styles.ACCENT), 1.5, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(box, 3.0, 3.0)
+            painter.setPen(QPen(QColor("#ffffff"), 1.0))
+            painter.setBrush(QColor(styles.ACCENT))
+            for point in _op_handles(selected_shape):
+                hx, hy = point.x() * sx, point.y() * sy
+                painter.drawRect(QRectF(hx - 4.0, hy - 4.0, 8.0, 8.0))
         painter.end()
 
     def _paint_mosaic_preview(self, painter: QPainter, draft: dict) -> None:
@@ -509,6 +729,7 @@ class AnnotationCanvas(QWidget):
 
     # ------------------------------------------------------------- 鼠标
     def mousePressEvent(self, event):  # noqa: N802
+        self._cancel_pending_text_edit()
         if event.button() == Qt.RightButton:
             self._draft = None
             self._text_drag_op = None
@@ -537,6 +758,27 @@ class AnnotationCanvas(QWidget):
         self._press_img = image_pos
         self._press_widget = QPointF(position)
         kind = self.tool
+        if kind == "select":
+            hit = self._shape_at(image_pos)
+            if hit is None:
+                self._selected_shape = None
+                self._shape_drag_mode = None
+                self._press_img = None
+                self._press_widget = None
+                self.update()
+                return
+            self._selected_shape = hit
+            self._selected_text = None
+            self._shape_drag_origin = deepcopy(hit)
+            self._shape_drag_press = QPointF(position)
+            self._shape_drag_moved = False
+            handle = self._shape_handle_at(hit, position)
+            self._shape_drag_handle = handle
+            self._shape_drag_mode = "resize" if handle is not None else "move"
+            self._sync_style_from_op(hit)
+            self.update()
+            return
+        self._selected_shape = None
         if kind == "text":
             hit = self._text_op_at(image_pos)
             if hit is not None:
@@ -574,6 +816,34 @@ class AnnotationCanvas(QWidget):
         self.update()
 
     def mouseMoveEvent(self, event):  # noqa: N802
+        shape_op = self._selected_shape
+        shape_mode = self._shape_drag_mode
+        if shape_mode is not None and shape_op is not None and self._shape_drag_press is not None:
+            press = self._shape_drag_press
+            dx_widget = event.position().x() - press.x()
+            dy_widget = event.position().y() - press.y()
+            if not self._shape_drag_moved and max(abs(dx_widget), abs(dy_widget)) < 4.0:
+                return
+            origin = self._shape_drag_origin or deepcopy(shape_op)
+            if not self._shape_drag_moved:
+                self._shape_drag_moved = True
+                self.doc.checkpoint()
+                self.setCursor(Qt.ClosedHandCursor if shape_mode == "move" else Qt.SizeFDiagCursor)
+            if shape_mode == "resize":
+                handle = self._shape_drag_handle if self._shape_drag_handle is not None else 0
+                _op_resize_to(shape_op, handle, self._to_image(event.position()))
+            else:
+                dx = dx_widget / max(1e-6, self._sx())
+                dy = dy_widget / max(1e-6, self._sy())
+                bounds = _op_bounds(origin)
+                width = float(self.doc.base.width())
+                height = float(self.doc.base.height())
+                dx = max(-bounds.left(), min(width - bounds.right(), dx))
+                dy = max(-bounds.top(), min(height - bounds.bottom(), dy))
+                _op_move_by(shape_op, dx, dy)
+            self.doc.rebuild()
+            self.update()
+            return
         op = self._text_drag_op
         if op is not None:
             press = self._text_drag_press
@@ -616,6 +886,20 @@ class AnnotationCanvas(QWidget):
     def mouseReleaseEvent(self, event):  # noqa: N802
         if event.button() != Qt.LeftButton:
             return
+        if self._shape_drag_mode is not None:
+            moved = self._shape_drag_moved
+            self._shape_drag_mode = None
+            self._shape_drag_handle = None
+            self._shape_drag_press = None
+            self._shape_drag_origin = None
+            self._shape_drag_moved = False
+            self._press_widget = None
+            self._press_img = None
+            self.setCursor(Qt.ArrowCursor if self.tool == "select" else Qt.CrossCursor)
+            if moved:
+                self.changed.emit()
+            self.update()
+            return
         drag_op = self._text_drag_op
         if drag_op is not None:
             moved = self._text_drag_moved
@@ -632,11 +916,9 @@ class AnnotationCanvas(QWidget):
                 self.changed.emit()
                 self.update()
             elif was_selected:
-                # 再点一次已选中的文字才进入改字，避免只想调字号时被输入框挡住。
-                self._begin_text(
-                    QPointF(float(drag_op.get("x", 0.0)), float(drag_op.get("y", 0.0))),
-                    op=drag_op,
-                )
+                # 再点一次已选中的文字才进入改字；跨过双击窗口再开框，
+                # 这样快速双击归「复制图片」，不会被输入框抢走。
+                self._schedule_text_edit(drag_op)
             else:
                 self.update()
             return
@@ -697,16 +979,29 @@ class AnnotationCanvas(QWidget):
     def mouseDoubleClickEvent(self, event):  # noqa: N802
         """双击画布 = 复制并关闭（保留 0.7.5 起「双击截图区域复制」的习惯）。
 
-        文字/序号工具本来就用单击输入，不抢它们的双击；其余工具前一次单击没有拖出
-        有效形状（笔迹至少两个点才提交），所以双击时画面里不会留下多余的框或点。
+        除序号工具（单击连续标号）外都生效：文字工具刚点开的空输入框、已选中文字
+        还在等双击窗口的改字请求都会先取消，不抢这次双击；已有文字的输入框内双击
+        由 QLineEdit 自己选词，不会走到画布这里。
         """
-        if (event.button() == Qt.LeftButton and self._text_edit is None
-                and self._draft is None and self.tool not in ("text", "step")):
+        if event.button() == Qt.LeftButton and self._draft is None and self.tool != "step":
+            self._cancel_pending_text_edit()
+            if self._text_edit is not None:
+                meta = self._text_meta or {}
+                if meta.get("op") is not None and self._text_edit.text().strip() != "":
+                    self.mousePressEvent(event)
+                    return
+                self._cancel_text()
+            self._text_drag_op = None
+            self._text_drag_press = None
+            self._text_drag_moved = False
+            self._shape_drag_mode = None
+            self._shape_drag_press = None
+            self._shape_drag_origin = None
+            self._shape_drag_moved = False
             self._pending_double_copy = True
             self._press_widget = QPointF(event.position())
             self._press_img = self._to_image(self._press_widget)
             return
-        # 与 QWidget 默认实现一样：不被当作复制时，双击的第二下按一次新的按下处理。
         self.mousePressEvent(event)
 
     def _commit(self, op: dict) -> None:
@@ -777,7 +1072,9 @@ class AnnotationCanvas(QWidget):
         edit.returnPressed.connect(self.commit_text)
         edit.editingFinished.connect(self._on_text_editing_finished)
         edit.cancelled.connect(self._cancel_text)
+        edit.copy_requested.connect(self._on_text_edit_copy_requested)
         self._text_edit = edit
+        edit.copy_on_double_click = op is None
         if op is not None:
             edit.setText(str(op.get("text") or ""))
             edit.selectAll()
@@ -899,11 +1196,24 @@ class AnnotationCanvas(QWidget):
         self.update()
         return True
 
+    def delete_selected_shape(self) -> bool:
+        op = self._selected_shape
+        if not self._has_op(op):
+            self._selected_shape = None
+            return False
+        self.doc.checkpoint()
+        self.doc.ops = [item for item in self.doc.ops if item is not op]
+        self.doc.rebuild()
+        self._selected_shape = None
+        self.changed.emit()
+        self.update()
+        return True
+
     def keyPressEvent(self, event):  # noqa: N802
-        # 选中文字（未在输入）时 Delete / Backspace 删除它；其余键继续冒泡给浮层。
-        if (self.tool == "text" and self._text_edit is None and self._has_op(self._selected_text)
-                and event.key() in (Qt.Key_Delete, Qt.Key_Backspace)):
-            if self.delete_selected_text():
+        # 选中文字 / 图形（未在输入）时 Delete / Backspace 删除它；其余键继续冒泡给浮层。
+        if self._text_edit is None and event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            deleted = self.delete_selected_text() if self.tool == "text" else self.delete_selected_shape()
+            if deleted:
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -912,16 +1222,22 @@ class AnnotationCanvas(QWidget):
     def undo(self) -> None:
         editing_existing = (self._text_edit is not None and self._text_meta is not None
                             and self._text_meta.get("op") is not None)
+        self._cancel_pending_text_edit()
         self.cancel_text()
         self._draft = None
         self._text_drag_op = None
         self._text_drag_press = None
         self._text_drag_moved = False
+        self._shape_drag_mode = None
+        self._shape_drag_press = None
+        self._shape_drag_origin = None
+        self._shape_drag_moved = False
         if editing_existing:
             # 正在改已有文字时撤销：只放弃这次输入，不能顺手撤掉别的标注。
             self.update()
             return
         self._selected_text = None
+        self._selected_shape = None
         if self.doc.undo():
             self.changed.emit()
         self.update()
@@ -929,15 +1245,21 @@ class AnnotationCanvas(QWidget):
     def redo(self) -> None:
         editing_existing = (self._text_edit is not None and self._text_meta is not None
                             and self._text_meta.get("op") is not None)
+        self._cancel_pending_text_edit()
         self.cancel_text()
         self._draft = None
         self._text_drag_op = None
         self._text_drag_press = None
         self._text_drag_moved = False
+        self._shape_drag_mode = None
+        self._shape_drag_press = None
+        self._shape_drag_origin = None
+        self._shape_drag_moved = False
         if editing_existing:
             self.update()
             return
         self._selected_text = None
+        self._selected_shape = None
         if self.doc.redo():
             self.changed.emit()
         self.update()
