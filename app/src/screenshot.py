@@ -16,8 +16,10 @@ from PySide6.QtWidgets import QWidget
 from . import styles
 from .components import apply_shadow  # noqa: F401  (统一引入，便于后续扩展)
 from .utils import logger
+from .window_picker import window_rect_under_cursor
 
 HINT_TEXT = "拖动框选 · Esc 取消 · 双击复制 · Ctrl+C 复制 · Ctrl+A 全屏 · C 复制光标色值"
+WINDOW_HINT_TEXT = "单击选中该窗口 · 拖动自由框选 · Esc 取消 · C 复制色值"
 
 #: 截图操作条上的动作 -> 划词工具栏的动作名（取品牌色与文字色用）。
 #: 两者共用一套品牌色（styles.BRAND）与文字色（styles.action_text_color），
@@ -67,7 +69,7 @@ class ScreenshotOverlay(QWidget):
     #: 取景本身就失败了（区别于"用户按 Esc 取消"）——控制器据此提示用户
     grab_failed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, window_picker=None):
         super().__init__(parent)
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.NoDropShadowWindowHint
@@ -104,6 +106,12 @@ class ScreenshotOverlay(QWidget):
         self._color_badge_pos = QPoint()
         #: 提示条实际绘制的外框（被操作条挡住时不画，留空矩形）。
         self._hint_box = QRect()
+        #: 悬停自动识别到的窗口（Qt 逻辑坐标，已裁到当前屏幕 / 浮层内）。
+        self._hover_window_rect = QRect()
+        self._hover_window_hwnd = 0
+        #: 鼠标按下时记住的悬停窗口；没拖开就抬起 = 单击选中整个窗口。
+        self._press_window_rect = QRect()
+        self._window_picker = window_picker or window_rect_under_cursor
 
     # ------------------------------------------------------------------ 启动
     def begin(self) -> bool:
@@ -136,10 +144,20 @@ class ScreenshotOverlay(QWidget):
         self._color_badge = ""
         self._color_badge_pos = QPoint()
         self._hint_box = QRect()
+        self._hover_window_rect = QRect()
+        self._hover_window_hwnd = 0
+        self._press_window_rect = QRect()
         self.showFullScreen()
         self.raise_()
         self.activateWindow()
         self.setFocus()
+        try:
+            self._current = self.mapFromGlobal(QCursor.pos())
+        except Exception:
+            self._current = QPoint()
+        self._refresh_hover_window()
+        self._sync_idle_cursor()
+        self.update()
         return True
 
     # ------------------------------------------------------------------ 绘制
@@ -156,22 +174,15 @@ class ScreenshotOverlay(QWidget):
         selection = self._current_selection()
         dim = QColor(8, 10, 16, 150)
         if selection.isValid() and selection.width() > 0 and selection.height() > 0:
-            # 选区外部压暗，内部保持原样
-            painter.setClipRect(rect)
-            painter.fillRect(QRect(rect.left(), rect.top(), rect.width(), selection.top() - rect.top()), dim)
-            painter.fillRect(QRect(rect.left(), selection.bottom() + 1, rect.width(),
-                                   rect.bottom() - selection.bottom()), dim)
-            painter.fillRect(QRect(rect.left(), selection.top(), selection.left() - rect.left(),
-                                   selection.height()), dim)
-            painter.fillRect(QRect(selection.right() + 1, selection.top(),
-                                   rect.right() - selection.right(), selection.height()), dim)
-
-            painter.setPen(QPen(QColor(styles.ACCENT), 1.6))
-            painter.drawRect(selection.adjusted(0, 0, -1, -1))
-            self._draw_corners(painter, selection)
-            self._draw_size_label(painter, selection)
+            self._paint_focus_region(painter, selection)
             if not self._drag_started:
                 self._draw_buttons(painter, selection)
+        elif (not self._selection.isValid() and self._hover_window_rect.isValid()
+              and self._hover_window_rect.width() > 0):
+            # 悬停自动识别的窗口：框外压暗、高亮边框，但不画操作条 ——
+            # 单击才选中这个窗口，按住拖动仍然是自由框选。
+            self._paint_focus_region(painter, self._hover_window_rect)
+            self._draw_crosshair(painter, self._current)
         else:
             painter.fillRect(rect, dim)
             self._draw_crosshair(painter, self._current)
@@ -179,6 +190,23 @@ class ScreenshotOverlay(QWidget):
         self._draw_hint(painter, selection)
         self._draw_color_badge(painter)
         painter.end()
+
+    def _paint_focus_region(self, painter: QPainter, region: QRect) -> None:
+        """把 region 内保持原样、外部压暗，并画出主题色边框 + 四角 + 尺寸标签。"""
+        rect = self.rect()
+        dim = QColor(8, 10, 16, 150)
+        painter.setClipRect(rect)
+        painter.fillRect(QRect(rect.left(), rect.top(), rect.width(), region.top() - rect.top()), dim)
+        painter.fillRect(QRect(rect.left(), region.bottom() + 1, rect.width(),
+                               rect.bottom() - region.bottom()), dim)
+        painter.fillRect(QRect(rect.left(), region.top(), region.left() - rect.left(),
+                               region.height()), dim)
+        painter.fillRect(QRect(region.right() + 1, region.top(),
+                               rect.right() - region.right(), region.height()), dim)
+        painter.setPen(QPen(QColor(styles.ACCENT), 1.6))
+        painter.drawRect(region.adjusted(0, 0, -1, -1))
+        self._draw_corners(painter, region)
+        self._draw_size_label(painter, region)
 
     def _current_selection(self) -> QRect:
         if self._selecting and self._drag_started:
@@ -379,7 +407,12 @@ class ScreenshotOverlay(QWidget):
         font = styles.font(10)
         painter.setFont(font)
         metrics = painter.fontMetrics()
-        width = metrics.horizontalAdvance(HINT_TEXT) + 28
+        hint_text = (
+            WINDOW_HINT_TEXT
+            if (not selection.isValid() and self._hover_window_rect.isValid())
+            else HINT_TEXT
+        )
+        width = metrics.horizontalAdvance(hint_text) + 28
         height = metrics.height() + 16
         box = QRect((self.width() - width) // 2, self.height() - height - 26, width, height)
         # 全屏 / 近底选区时操作条会贴到屏幕下沿，和底部提示条重叠：以操作条为先，
@@ -396,7 +429,7 @@ class ScreenshotOverlay(QWidget):
         painter.drawRoundedRect(box.adjusted(0, 0, -1, -1), 12, 12)
         # 提示条始终是深色半透明底，文字固定浅色确保深浅主题下都清晰可读
         painter.setPen(QColor("#eef2ff"))
-        painter.drawText(box, Qt.AlignCenter, HINT_TEXT)
+        painter.drawText(box, Qt.AlignCenter, hint_text)
 
     def _draw_color_badge(self, painter: QPainter) -> None:
         if not self._color_badge:
@@ -450,6 +483,43 @@ class ScreenshotOverlay(QWidget):
         self._color_badge = ""
         self.update()
 
+    # ------------------------------------------------------------------ 悬停窗口
+    def _refresh_hover_window(self) -> bool:
+        """查询光标下最上层可见窗口并换成浮层本地坐标；只在未框选时生效。"""
+        result = None
+        if (self._background is not None and not self._selecting
+                and not self._drag_started and not self._selection.isValid()):
+            try:
+                result = self._window_picker()
+            except Exception:
+                logger.debug("查找悬停窗口失败", exc_info=True)
+                result = None
+        rect = QRect()
+        hwnd = 0
+        if result:
+            try:
+                hwnd, global_rect = result
+                rect = QRect(global_rect).translated(-self.geometry().topLeft()).intersected(self.rect())
+                hwnd = int(hwnd)
+            except Exception:
+                rect = QRect()
+                hwnd = 0
+        if (rect.width() < 3 or rect.height() < 3 or not rect.contains(self._current)):
+            rect = QRect()
+            hwnd = 0
+        changed = rect != self._hover_window_rect or hwnd != self._hover_window_hwnd
+        self._hover_window_rect = rect
+        self._hover_window_hwnd = hwnd
+        return changed
+
+    def _sync_idle_cursor(self) -> None:
+        """未选中任何区域时：悬停窗口上用手型，否则十字准星。"""
+        if self._selecting or self._selection.isValid() or self._buttons:
+            return
+        cursor = Qt.PointingHandCursor if self._hover_window_rect.isValid() else Qt.CrossCursor
+        if self.cursor().shape() != cursor:
+            self.setCursor(cursor)
+
     # ------------------------------------------------------------------ 交互
     def mousePressEvent(self, event):  # noqa: N802
         if event.button() != Qt.LeftButton:
@@ -485,6 +555,12 @@ class ScreenshotOverlay(QWidget):
         self._press_in_selection = (
             self._selection.isValid() and self._selection.contains(position)
         )
+        self._press_window_rect = QRect()
+        if (not self._selection.isValid() and self._hover_window_rect.isValid()
+                and self._hover_window_rect.contains(position)):
+            # 悬停窗口上按下：先记住它。没拖开就抬起 = 单击选中整个窗口；
+            # 一旦拖过阈值，这个记忆就被清掉，按自由框选处理。
+            self._press_window_rect = QRect(self._hover_window_rect)
         # 按下时**不**清选区/操作条/卡片：等鼠标真的拖过 DRAG_THRESHOLD 再清
         # （见 mouseMoveEvent）。否则单击选区的瞬间画面会闪成 1×1 选区、操作条
         # 闪没，而且双击的第一下就把原选区丢了，第二下无从复制。
@@ -504,24 +580,32 @@ class ScreenshotOverlay(QWidget):
                 self._buttons = []
                 self._card_rect = QRect()
                 self._hover_button = -1
+                self._hover_window_rect = QRect()
+                self._hover_window_hwnd = 0
+                self._press_window_rect = QRect()
                 self.setCursor(Qt.CrossCursor)
-        if not self._selecting and self._buttons:
-            hovered = -1
-            for index, (box, _label, _action) in enumerate(self._buttons):
-                if box.contains(position):
-                    hovered = index
-                    break
-            if hovered != self._hover_button:
-                self._hover_button = hovered
-            # 光标：按钮上是手型，卡片留白上是箭头（点了也不做事），其余保持十字
-            if hovered >= 0:
-                cursor = Qt.PointingHandCursor
-            elif self._card_rect.contains(position):
-                cursor = Qt.ArrowCursor
-            else:
-                cursor = Qt.CrossCursor
-            if self.cursor().shape() != cursor:
-                self.setCursor(cursor)
+        if not self._selecting:
+            if not self._selection.isValid():
+                self._refresh_hover_window()
+            if self._buttons:
+                hovered = -1
+                for index, (box, _label, _action) in enumerate(self._buttons):
+                    if box.contains(position):
+                        hovered = index
+                        break
+                if hovered != self._hover_button:
+                    self._hover_button = hovered
+                # 光标：按钮上是手型，卡片留白上是箭头（点了也不做事），其余保持十字
+                if hovered >= 0:
+                    cursor = Qt.PointingHandCursor
+                elif self._card_rect.contains(position):
+                    cursor = Qt.ArrowCursor
+                else:
+                    cursor = Qt.CrossCursor
+                if self.cursor().shape() != cursor:
+                    self.setCursor(cursor)
+            elif not self._selection.isValid():
+                self._sync_idle_cursor()
         self.update()
 
     def mouseReleaseEvent(self, event):  # noqa: N802
@@ -540,6 +624,7 @@ class ScreenshotOverlay(QWidget):
         if not self._selecting:
             return
         release_position = event.position().toPoint()
+        self._current = release_position
         moved = max(
             abs(release_position.x() - self._origin.x()),
             abs(release_position.y() - self._origin.y()),
@@ -557,14 +642,25 @@ class ScreenshotOverlay(QWidget):
             if pending_copy and self._selection.isValid():
                 self._press_in_selection = False
                 self._hover_button = -1
+                self._press_window_rect = QRect()
                 self._finish("copy")
                 return
             if not self._press_in_selection:
                 self._selection = QRect()
                 self._buttons = []
                 self._card_rect = QRect()
+                press_window = self._press_window_rect
+                if press_window.isValid():
+                    # 悬停窗口上单击（没拖开）：直接把整个窗口范围当作选区。
+                    self._selection = QRect(press_window).intersected(self.rect())
+                    self._hover_window_rect = QRect()
+                    self._hover_window_hwnd = 0
             self._press_in_selection = False
             self._hover_button = -1
+            self._press_window_rect = QRect()
+            if not self._selection.isValid():
+                self._refresh_hover_window()
+            self._sync_idle_cursor()
             self.update()
             return
         # 真的拖出了新选区（拖开时已清掉原选区和操作条）
@@ -577,6 +673,12 @@ class ScreenshotOverlay(QWidget):
         self._card_rect = QRect()
         self._press_in_selection = False
         self._hover_button = -1
+        self._press_window_rect = QRect()
+        self._hover_window_rect = QRect()
+        self._hover_window_hwnd = 0
+        if not self._selection.isValid():
+            self._refresh_hover_window()
+        self._sync_idle_cursor()
         self.update()
 
     def mouseDoubleClickEvent(self, event):  # noqa: N802
@@ -628,6 +730,9 @@ class ScreenshotOverlay(QWidget):
             self._pending_double_copy = False
             self._pressed_button = None
             self._hover_button = -1
+            self._hover_window_rect = QRect()
+            self._hover_window_hwnd = 0
+            self._press_window_rect = QRect()
             self.setCursor(Qt.CrossCursor)
             self.update()
         elif key == Qt.Key_C and not event.modifiers():
@@ -691,3 +796,6 @@ class ScreenshotOverlay(QWidget):
         self._hover_button = -1
         self._color_badge = ""
         self._hint_box = QRect()
+        self._hover_window_rect = QRect()
+        self._hover_window_hwnd = 0
+        self._press_window_rect = QRect()

@@ -212,7 +212,14 @@ Markdown 上色用的是可嵌入的 HTML `<span>`（GitHub/多数编辑器支�
 用户自定义的其它快捷键不动。截图翻译、翻译选中文字：默认 `F1` / `Ctrl+Alt+T`。
 
 1. 屏幕冻结变暗，出现十字准星
-2. 拖动框选任意区域（显示实时像素尺寸，四角高亮）。也可以按 **`Ctrl+A`** 直接选中整屏；
+2. **悬停自动识别窗口**（0.8.1）：鼠标移到某个窗口上会自动高亮它的可见范围（DWM 扩展边框，去掉阴影留白），
+   光标变成手型、提示条显示「单击选中该窗口」。**单击**直接选中整个窗口；按住**拖动**仍自由框选任意区域
+   （拖动超过 6px 即放弃悬停窗口，改画自己的橡皮筋）；悬停窗口上**双击**等同复制整窗并关闭浮层。
+   只识别最上层的真实顶层窗口：跳过本工具自己的浮窗、不可见 / 最小化 / 被 DWM cloak（其它虚拟桌面、UWP 挂起）
+   的窗口，以及桌面 / 任务栏外壳（`Progman` / `WorkerW` / `Shell_TrayWnd` 等）；超出当前屏幕的窗口范围会被
+   裁到当前屏。方向键不需要，鼠标移动即识别（Win32 `EnumWindows` 按 z-order 查 `GetCursorPos` 下的第一个命中，
+   约 20ms 节流；也可以用 `QT_QPA_PLATFORM=offscreen` 离屏测试，此时默认不碰真实桌面窗口）。
+   选中任意区域时显示实时像素尺寸，四角高亮。也可以按 **`Ctrl+A`** 直接选中整屏；
    移动鼠标后按 **`C`** 复制光标所在像素的十六进制色值（如 `#20303F`），光标旁会短暂显示提示
 3. 松手后选区下方出现操作条（外观与划词工具栏同一套：主题色圆角卡片 + 扁平文字按钮；
    小屏 / 近全屏选区放不下一行时自动换行）：
@@ -789,6 +796,7 @@ dsh-select-tools/
     │   ├── clipboard_snapshot.py # 剪贴板快照（内容 + 序号 + 用户写剪贴板的计数）
     │   ├── toolbar.py / panel.py / screenshot.py / records.py / settings_view.py
     │   ├── screenshot_editor.py # 截图标注编辑器（文字/图形/荧光笔/马赛克/序号 + 撤销重做 + 导出）
+    │   ├── window_picker.py    # 截图悬停自动识别窗口（Win32 z-order 枚举 + DWM 扩展边框 → Qt 逻辑矩形）
     │   ├── pin_window.py       # 桌面贴图窗口 + PinManager 持久化 / 重启恢复
     │   ├── gif_recorder.py     # 选区 GIF 录制控制条 + Pillow 后台编码 + 结果预览窗
     │   ├── hub.py              # 「记录」的落点：存储后端探测 / 待办追加 / 收藏写入 / CalDAV 事件读写（与 personal-hub 同源）
@@ -985,6 +993,7 @@ python tools\format_edit_test.py  # LaTeX/MD 格式编辑：悬停菜单 + toggl
 python tools\replace_result_test.py # 润色结果「替换原文」：剪贴板 + 切原窗口 + Ctrl+V（8 项）
 python tools\toolbar_width_test.py # 工具栏不裁字（**必须在真实屏跑**，别设 QT_QPA_PLATFORM）（19 项）
 python tools\screenshot_editor_test.py # 标注编辑器：图形/文字/马赛克/撤销重做/导出信号（55 项）
+python tools\window_picker_test.py    # 截图悬停自动识别窗口 / 单击选窗 / 拖动自由框选（27 项）
 python tools\pin_window_test.py       # 桌面贴图：拖动/等比缩放/关闭/重启恢复/损坏跳过（36 项）
 python tools\gif_recorder_test.py     # GIF 录制：暂停继续/编码/取消/自动结束/失败（38 项）
 python tools\screenshot_hotkey_test.py # 默认 F1 / 旧默认迁移 / 无修饰功能键匹配（39 项）

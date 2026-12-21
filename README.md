@@ -149,7 +149,7 @@ Python 侧优先采用它 —— 否则插件写的命令与 Python 轮询的目
   同义词 + 辨析 + 例句，并自动收录进**单词本**（`<工作空间>/wordbook.json`，**按词典原形收录**：
   running / runs / ran 都归到 run，同词累加查询次数、另记选中形式）；设置 → 单词本里可导出
   按次数排序的背诵用 Markdown。
-* **截图增强**（2026-12-21，0.8.0）：默认截图快捷键改为 **F1**（可单独按；设置页仍可改，
+* **截图增强**（2026-12-21，0.8.x）：默认截图快捷键改为 **F1**（可单独按；设置页仍可改，
   旧配置里仍是旧默认 `ctrl+alt+z` 的会一次性迁移为 F1，用户自定义的其它快捷键不变）。
   框选后的操作条新增「标注 / 钉在桌面 / 录制 GIF」：
   - **标注**：文字、矩形、椭圆、箭头、画笔、荧光笔、马赛克、序号，色板与线宽，撤销 / 重做；
@@ -161,6 +161,8 @@ Python 侧优先采用它 —— 否则插件写的命令与 Python 轮询的目
     `Space` 暂停）；默认 10fps、最长 20 秒（`config.json` 的 `gif_fps` / `gif_max_seconds` 可调）。
     后台用 Pillow 编码成循环 GIF 存到 `captures\record-*.gif`，结束后有预览窗可打开文件夹或复制路径。
   - **取色 / 全屏**：截图浮层按 `Ctrl+A` 选中整屏；按 `C` 复制光标处色值（如 `#20303F`）并提示。
+  - **悬停自动识别窗口**（0.8.1）：截图浮层打开后鼠标移到任意窗口上，自动高亮该窗口的可见范围；
+    单击直接选中整个窗口，拖动仍然自由框选，悬停窗口上双击等同复制整窗。桌面 / 任务栏 / 本工具自己的浮窗不参与候选。
   - 双击选区自动复制到剪贴板保留。
 * **记录**（2026-11-23 顶替原来的「备注」）：点它，模型判断这段内容该进
   **待办 / 日历 / 收藏** 的哪一格（可以同时进多处，也可以都不进），然后自动写下去；
@@ -387,6 +389,7 @@ python tools\settings_wheel_test.py   # 设置页滚轮
 python tools\settings_layout_test.py  # 设置页布局
 python tools\functional_test.py       # 工具栏/动作链路/面板/记录/截图/设置
 python tools\screenshot_double_click_test.py # 截图浮层：双击复制 + 新入口 + 取色/全屏（56 项）
+python tools\window_picker_test.py    # 截图悬停自动识别窗口 / 单击选窗 / 拖动自由框选（27 项）
 python tools\screenshot_editor_test.py # 截图标注编辑器：图形/文字/马赛克/撤销重做/导出（55 项）
 python tools\pin_window_test.py       # 桌面贴图：拖动/等比缩放/关闭/重启恢复（36 项）
 python tools\gif_recorder_test.py     # 选区 GIF 录制与 Pillow 编码（38 项）

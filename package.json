@@ -1,6 +1,6 @@
 {
   "name": "dsh-select-tools",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "type": "module",
   "description": "DSH 划词截图助手与日历 · 待办 · 收藏中心：托管桌面划词与悬浮球工具，支持 F1 截图、标注编辑、桌面贴图、GIF 录制、划词翻译、润色、智能记录与一键发送至 DSH 会话，并在侧边栏提供 CalDAV 日历与 WebDAV 双向同步待办/收藏面板及 Agent 工具",
   "license": "MIT",

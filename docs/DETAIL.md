@@ -11,6 +11,10 @@
 自动恢复未手动关闭的贴图；GIF 录制用 Pillow 后台编码为循环动图（`gif_recorder.py`）。
 详见 [../app/README.md](../app/README.md) 第 3 节与各模块顶部注释。
 
+0.8.1 起截图浮层支持**悬停自动识别窗口**（`window_picker.py`）：按 z-order 枚举顶层窗口、排除本进程 /
+不可见 / 最小化 / DWM cloak / 外壳窗口，优先用 `DWMWA_EXTENDED_FRAME_BOUNDS` 取可见边框并换算为 Qt 逻辑坐标；
+鼠标悬停自动高亮，单击选中整窗，拖动仍自由框选，双击复制整窗。
+
 2026-12-01 起原来的 `dsh-personal-hub` 插件整包并入本插件（代码在 `lib/hub/`）：
 一个 apply、一份配置、一条日志、一套路由（`/api/select-tools/hub`），
 Python 侧也不再探测"另一个插件装没装"。
