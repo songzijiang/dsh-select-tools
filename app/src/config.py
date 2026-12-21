@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -44,8 +45,15 @@ DEFAULTS: dict = {
     #: 代理：空 = 自动读 Windows 系统代理；"direct" = 强制直连；也可填 127.0.0.1:7890。
     #: 部分网络直连 speech.platform.bing.com 会 TLS 失败，此时需要代理。
     "tts_proxy": "",
-    "hotkey": "ctrl+alt+z",
+    #: 截图 / 截图翻译的全局快捷键。2026-12-21 起默认 F1（单独按，无需修饰键）。
+    #: 旧版本默认 ctrl+alt+z 的配置由 hotkey_f1_migrated 在加载时一次性迁移；
+    #: 用户自己改过的其他值不动。
+    "hotkey": "f1",
+    "hotkey_f1_migrated": False,
     "translate_hotkey": "ctrl+alt+t",
+    # GIF 录制：帧率与最长时长（秒）。键列在 DEFAULTS 里，用户手改 config.json 后能保留。
+    "gif_fps": 10,
+    "gif_max_seconds": 20,
     "toolbar_enabled": True,
     # 是否显示自己的托盘图标。**恒为 False**（2026-09-30）：划词工具成了 DSH Desktop
     # 的外接插件，任务栏/托盘里不再有自己的图标，入口是 dsh 里的 `/select-tools` 命令
@@ -69,8 +77,9 @@ DEFAULTS: dict = {
     "copy_popup_enabled": True,
     #: 图片复制弹窗的完整截图工具条（2026-11-25 用户要求接 Snow Shot）：外部截图工具
     #: 按 Enter 把图写进剪贴板时（没有 Ctrl+C 信号，靠剪贴板序号发现），在光标附近弹
-    #: 「截图翻译 / 仅取文字 / 记录 / 复制图片 / 保存图片 / 联系大肥鱼」六个按钮 ——
-    #: 与截图浮层的操作条一致。自己 Ctrl+C 复制图片也按这个开关走；关掉则回到旧行为
+    #: 「截图翻译 / 仅取文字 / 记录 / 复制图片 / 保存图片 / 联系大肥鱼」六个常用按钮
+    #: （截图浮层 0.8.0 另加了 标注 / 钉在桌面 / 录制 GIF，这里保持精简不变）。
+    #: 自己 Ctrl+C 复制图片也按这个开关走；关掉则回到旧行为
     #: （图片复制只留「联系大肥鱼」）。
     "copy_popup_image_actions": True,
     "min_select_chars": 1,
@@ -552,6 +561,40 @@ class Config:
         self._data = {**DEFAULTS, **data}
         # Key 只有一个来源：设置页保存进 config.json 的 api_key。2026-11-21 起不再
         # 自动发现 —— 既不读环境变量，也不翻本机其它工具的配置文件。
+        # 2026-12-21：截图默认快捷键从 ctrl+alt+z 改为 F1。只迁移「从未迁移过
+        # 且值仍是旧默认」的配置；用户自定义的快捷键保持不变。标记随后落盘
+        # （任何一次 save 都会写），用户以后主动改回 ctrl+alt+z 也不会被再次覆盖。
+        saved_raw = str(self._data.get("hotkey", "") or "")
+        saved_hotkey = saved_raw.strip().lower()
+        migrated = False
+        if not saved_hotkey:
+            self._data["hotkey"] = "f1"
+        elif not bool(self._data.get("hotkey_f1_migrated", False)) \
+                and self._is_legacy_screenshot_hotkey(saved_hotkey):
+            self._data["hotkey"] = "f1"
+            migrated = True
+        self._data["hotkey_f1_migrated"] = True
+        if migrated:
+            # 旧默认迁移后立刻写盘，别等退出时才落盘（进程被强杀会丢标记）。
+            self.save()
+
+    @staticmethod
+    def _is_legacy_screenshot_hotkey(raw: str) -> bool:
+        """旧默认 Ctrl+Alt+Z 的各种写法（空格 / 大小写 / 用 - 分隔）都认。"""
+        text = str(raw or "").strip().lower().replace(" ", "")
+        if not text:
+            return False
+        parts = [part for part in (text.split("+") if "+" in text else re.split(r"-", text)) if part]
+        aliases = {"control": "ctrl", "ctl": "ctrl", "option": "alt", "cmd": "win", "meta": "win"}
+        modifiers: set[str] = set()
+        keys: list[str] = []
+        for part in parts:
+            part = aliases.get(part, part)
+            if part in ("ctrl", "alt", "shift", "win"):
+                modifiers.add(part)
+            else:
+                keys.append(part)
+        return modifiers == {"ctrl", "alt"} and keys == ["z"]
 
     def save(self) -> bool:
         """落盘。返回是否**真的写成功** —— 调用方要据此提示用户。

@@ -286,6 +286,15 @@ def parse_hotkey(text: str) -> dict | None:
     return {**mods, "key": keys[0]}
 
 
+def is_modifier_free_key(key: str) -> bool:
+    """单独的 F1–F24 可以当全局快捷键（不需要 Ctrl/Alt/Shift/Win）。
+
+    普通字母键不行：没有修饰键的字母键会在用户正常打字时频繁误触发。
+    功能键没有这个副作用，F1 这类默认截图键也正该单独使用。
+    """
+    return bool(re.fullmatch(r"f(?:[1-9]|1[0-9]|2[0-4])", str(key or "").strip().lower()))
+
+
 def hotkey_display(text: str) -> str:
     if not text:
         return ""

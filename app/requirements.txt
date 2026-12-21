@@ -1,4 +1,6 @@
 PySide6>=6.6
 requests>=2.31
+# 录制动图 → GIF（截图浮层的「录制 GIF」）：Pillow 负责 GIF 编码
+Pillow>=10.0
 # 朗读（划词工具栏「朗读」）：Edge 在线语音，免 API Key。缺了只会让朗读报错，不影响其它功能。
 edge-tts>=7.4

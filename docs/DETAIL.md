@@ -5,6 +5,12 @@
 小组件、开机自启、IPC 通道）见 [../app/README.md](../app/README.md)，宿主侧的接线、
 配置项与排障见 [../README.md](../README.md)。
 
+2026-12-21（0.8.0）截图侧增强：默认截图键改为 `F1`（旧默认 `ctrl+alt+z` 一次性迁移）；
+框选操作条新增「标注 / 钉在桌面 / 录制 GIF」——标注编辑器支持文字、图形、箭头、画笔、
+荧光笔、马赛克、序号与撤销重做；贴图置顶、可拖动等比缩放，`pins.json` 记录几何，重启后
+自动恢复未手动关闭的贴图；GIF 录制用 Pillow 后台编码为循环动图（`gif_recorder.py`）。
+详见 [../app/README.md](../app/README.md) 第 3 节与各模块顶部注释。
+
 2026-12-01 起原来的 `dsh-personal-hub` 插件整包并入本插件（代码在 `lib/hub/`）：
 一个 apply、一份配置、一条日志、一套路由（`/api/select-tools/hub`），
 Python 侧也不再探测"另一个插件装没装"。

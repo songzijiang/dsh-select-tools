@@ -270,7 +270,7 @@ class SettingsWindow(FloatingWindow):
         card_select, lay_select = _make_card("划词与快捷键")
         form_hk = _make_form()
         self.hk_translate = QLineEdit()
-        self.hk_translate.setPlaceholderText("例如 alt+q")
+        self.hk_translate.setPlaceholderText("例如 F1 或 alt+q")
         self.hk_selection = QLineEdit()
         self.hk_selection.setPlaceholderText("例如 alt+t")
         form_hk.addRow(self._label("截图翻译"), self.hk_translate)

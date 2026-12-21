@@ -6,8 +6,9 @@
   1. 拖拽建选区后，在选区内双击 → 抬起时执行 copy：关窗、裁剪尺寸正确、底图释放；
   2. 双击第一下的按下/按下期间重绘不会闪 1×1 选区，单击选区不丢原选区；
   3. 双击按下时不提前关窗，等第二下抬起再执行（避免抬起穿透到底下窗口）；
-  4. 操作条（含与选区重叠的近全屏选区）、选区外、无选区首次双击、右键、Ctrl+C、DPR 等边界；
+  4. 操作条（现在 9 个按钮、窄屏会换行，含与选区重叠的近全屏选区）、选区外、无选区首次双击、右键、Ctrl+C、DPR 等边界；
   5. 单击选区后 / 重新拖选后尚未重绘的短暂窗口里，操作条状态不会错乱。
+  6. 标注 / 钉在桌面 / 录制 GIF 三个新入口，Ctrl+A 全屏选区与 C 取色。
 
 用法：python tools/screenshot_double_click_test.py
 """
@@ -137,17 +138,17 @@ def main() -> int:
     check("刚拖完尚未重绘：没有旧操作条残留",
           not overlay._buttons and not overlay._card_rect.isValid())
     paint_now(overlay)
-    check("选区生成后操作条已绘制", len(overlay._buttons) == 6, str(len(overlay._buttons)))
+    check("选区生成后操作条已绘制", len(overlay._buttons) == 9, str(len(overlay._buttons)))
 
     inside = QPointF(selection.center())
     overlay.mousePressEvent(FakeMouse(inside))
     check("双击第一下按下：画面仍是原选区（不闪 1×1）",
-          overlay._current_selection() == selection and len(overlay._buttons) == 6)
+          overlay._current_selection() == selection and len(overlay._buttons) == 9)
     overlay.repaint()
     app.processEvents()
     check("按下期间重绘也不闪 1×1、操作条保留",
           overlay._current_selection() == selection
-          and len(overlay._buttons) == 6 and overlay._card_rect.isValid())
+          and len(overlay._buttons) == 9 and overlay._card_rect.isValid())
     overlay.mouseReleaseEvent(FakeMouse(inside))
     check("单击选区保留原选区（不丢给双击第一下）",
           overlay._selection == selection and not overlay._selecting, str(overlay._selection))
@@ -176,7 +177,7 @@ def main() -> int:
     overlay2.mouseMoveEvent(FakeMouse(micro))
     check("按下后微动（< 6px）不进入重新框选",
           not overlay2._drag_started and overlay2._selection.isValid()
-          and len(overlay2._buttons) == 6)
+          and len(overlay2._buttons) == 9)
     overlay2.mouseReleaseEvent(FakeMouse(micro))
     check("微动松手仍保留原选区且未复制",
           overlay2._selection == QRect(40, 30, 180, 90) and not captured2)
@@ -221,7 +222,7 @@ def main() -> int:
           not overlay3._buttons and not overlay3._card_rect.isValid())
     paint_now(overlay3)
     check("重绘后新选区的操作条重建",
-          len(overlay3._buttons) == 6 and overlay3._card_rect.isValid())
+        len(overlay3._buttons) == 9 and overlay3._card_rect.isValid())
     overlay3.hide()
 
     # ---------------------------------------- 4. 单击选区外：放弃当前选区
@@ -262,7 +263,7 @@ def main() -> int:
     check("双击操作条留白不复制选区、原选区保留",
           not captured5 and overlay5.isVisible() and overlay5._selection == selection5)
 
-    blank = QPointF(200, 130)
+    blank = QPointF(200, 50)
     check("测试前提：选区空白点不在操作条上",
           selection5.contains(blank.toPoint()) and not overlay5._card_rect.contains(blank.toPoint()))
     double_click(overlay5, blank)
@@ -325,7 +326,7 @@ def main() -> int:
     overlay11.mousePressEvent(FakeMouse(center11))
     overlay11.mouseReleaseEvent(FakeMouse(center11))
     check("单击选区后（未强制重绘）操作条/卡片仍在",
-          len(overlay11._buttons) == 6 and overlay11._card_rect.isValid()
+          len(overlay11._buttons) == 9 and overlay11._card_rect.isValid()
           and overlay11._selection == QRect(40, 30, 180, 90))
     copy_box = next(box for box, _l, action in overlay11._buttons if action == "copy")
     overlay11.mousePressEvent(FakeMouse(QPointF(copy_box.center())))
@@ -393,6 +394,75 @@ def main() -> int:
     check("真实双击抬起后复制并关窗",
           len(captured13) == 1 and captured13[0][1] == "copy" and not overlay13.isVisible(),
           str([(p.width(), p.height(), a) for p, a in captured13]))
+
+    # ------------------------------ 12. 新增入口：标注 / 钉在桌面 / 录制 GIF
+    overlay14, captured14 = new_overlay(QRect(60, 40, 220, 100))
+    actions14 = [action for _box, _label, action in overlay14._buttons]
+    check("操作条包含新入口：标注 / 钉在桌面 / 录制 GIF",
+          all(name in actions14 for name in ("edit", "pin", "gif")),
+          str(actions14))
+    check("9 个按钮都在卡片范围内（窄屏自动换行）",
+          all(overlay14._card_rect.contains(box) for box, _label, _action in overlay14._buttons)
+          and overlay14._card_rect.right() <= overlay14.width() - 10 + 1
+          and overlay14._card_rect.bottom() <= overlay14.height() - 10 + 1,
+          str(overlay14._card_rect))
+    for action_name in ("edit", "pin"):
+        ov, cap = new_overlay(QRect(60, 40, 220, 100))
+        box = next(b for b, _l, a in ov._buttons if a == action_name)
+        ov.mousePressEvent(FakeMouse(QPointF(box.center())))
+        ov.mouseReleaseEvent(FakeMouse(QPointF(box.center())))
+        app.processEvents()
+        check(f"点击「{action_name}」按钮发出对应动作并关闭浮层",
+              len(cap) == 1 and cap[0][1] == action_name and not ov.isVisible()
+              and cap[0][0].width() == 220 and cap[0][0].height() == 100,
+              str([(p.width(), p.height(), a) for p, a in cap]))
+
+    ov_gif, cap_gif = new_overlay(QRect(60, 40, 220, 100))
+    gif_regions: list[QRect] = []
+    ov_gif.gif_requested.connect(lambda rect: gif_regions.append(QRect(rect)))
+    gif_box = next(b for b, _l, a in ov_gif._buttons if a == "gif")
+    ov_gif.mousePressEvent(FakeMouse(QPointF(gif_box.center())))
+    ov_gif.mouseReleaseEvent(FakeMouse(QPointF(gif_box.center())))
+    app.processEvents()
+    check("点击「录制 GIF」发出选区全局坐标且不裁剪复制",
+          not cap_gif and len(gif_regions) == 1
+          and gif_regions[0].size() == QRect(60, 40, 220, 100).size()
+          and gif_regions[0].topLeft() == ov_gif.geometry().topLeft() + QRect(60, 40, 220, 100).topLeft()
+          and not ov_gif.isVisible() and ov_gif._background is None,
+          str(gif_regions))
+
+    # Ctrl+A 全屏选区
+    overlay15, captured15 = new_overlay(QRect())
+    overlay15.keyPressEvent(FakeKey(Qt.Key_A, Qt.ControlModifier))
+    app.processEvents()
+    check("Ctrl+A 选中整个屏幕", overlay15._selection == QRect(0, 0, 400, 200),
+          str(overlay15._selection))
+    paint_now(overlay15)
+    check("Ctrl+A 后操作条可用", len(overlay15._buttons) == 9 and overlay15._card_rect.isValid())
+    overlaps_hint = (
+        overlay15._card_rect.isValid() and not overlay15._hint_box.isEmpty()
+        and overlay15._card_rect.intersects(overlay15._hint_box)
+    )
+    check("全屏/近底选区：提示条与操作条重叠时不画提示条（不盖住按钮）",
+          not overlaps_hint and (overlay15._hint_box.isEmpty() or not overlay15._card_rect.intersects(overlay15._hint_box)),
+          f"card={overlay15._card_rect} hint={overlay15._hint_box}")
+
+    # C 取色：复制光标所在像素的十六进制颜色
+    overlay16, _captured16 = new_overlay(QRect())
+    overlay16._current = QPoint(10, 10)
+    QApplication.clipboard().setText("")
+    overlay16.keyPressEvent(FakeKey(Qt.Key_C))
+    app.processEvents()
+    check("C 键复制光标处色值到剪贴板",
+          QApplication.clipboard().text().upper() == "#20303F",
+          QApplication.clipboard().text())
+    check("C 键取色后有屏幕提示徽标", overlay16._color_badge.upper() == "#20303F")
+    overlay16._selection = QRect(10, 10, 100, 50)
+    overlay16.keyPressEvent(FakeKey(Qt.Key_C, Qt.ControlModifier))
+    app.processEvents()
+    check("Ctrl+C 仍然是复制截图而不是取色",
+          len(_captured16) == 1 and _captured16[0][1] == "copy")
+    overlay16.hide()
 
     print(f"\n{'=' * 56}")
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")

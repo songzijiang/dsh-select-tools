@@ -106,7 +106,7 @@ def main() -> int:
     actions = [action for _label, action, _primary in specs]
     check("截图：操作条有「记录」", "record" in actions, "、".join(actions))
     check("截图：按钮文案是「记录」", any(label == "记录" for label, _a, _p in specs))
-    check("截图：按钮数量 6 个", len(specs) == 6, str(len(specs)))
+    check("截图：按钮数量 9 个（2026-12-21 新增 标注 / 钉在桌面 / 录制 GIF）", len(specs) == 9, str(len(specs)))
     check("截图：「记录」在主按钮之后", actions.index("record") > actions.index("translate"))
     check("截图：「记录」有品牌色", overlay._chip_base("record") == styles.BRAND["record"],
           overlay._chip_base("record"))

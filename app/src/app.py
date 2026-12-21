@@ -29,13 +29,16 @@ from .components import FloatingWindow, GradientButton
 from .data import HistoryStore
 from .hub_view import HubWindow
 from .desk_widget import DeskWidget
+from .gif_recorder import GifRecorder
 from .input_hooks import IS_WINDOWS, InputHooks, foreground_window, point_on_own_window, user32
 from .input_state import send_ctrl_v
 from .notes import NotesArchive
 from .notes_view import NotesWindow
 from .panel import ResultPanel
+from .pin_window import PinManager
 from .records import RecordsWindow
 from .screenshot import ScreenshotOverlay
+from .screenshot_editor import ScreenshotEditor
 from .settings_view import SettingsWindow
 from .speech import SpeechService
 from .textcapture import SelectionCapture, send_ctrl_c
@@ -242,6 +245,11 @@ class SelectionToolsApp(QObject):
         self.notes_window = NotesWindow(self.cfg)
         self.overlay = ScreenshotOverlay()
         self.toast = Toast()
+        # 截图标注编辑器（同一时间只有一个，按需新建）
+        self._editor: ScreenshotEditor | None = None
+        # 桌面贴图（Pin）与选区 GIF 录制
+        self.pin_manager = PinManager(self)
+        self.gif_recorder = GifRecorder(self.cfg, self)
         # 朗读（2026-12-10）：Edge 在线语音，按内容自动选语言与音色（见 src/speech.py）。
         # 念完 / 被停掉都会回 reading_changed，翻译结果窗原文旁的喇叭按钮据此切换图标。
         self.speech = SpeechService(self.cfg)
@@ -351,6 +359,10 @@ class SelectionToolsApp(QObject):
         self._tray_visible = False
         logger.info("不显示托盘图标（划词工具由 DSH Desktop 插件托管）")
         self._refresh_notes_info()
+        try:
+            self.pin_manager.restore()
+        except Exception:
+            logger.warning("恢复桌面贴图失败", exc_info=True)
         logger.info("Select Tools 已启动（%s），划词笔记：%s", "Windows" if IS_WINDOWS else sys.platform,
                     self.archive.path)
         if not self.cfg.has_key:
@@ -542,6 +554,12 @@ class SelectionToolsApp(QObject):
         self.overlay.captured.connect(self._on_screenshot)
         self.overlay.cancelled.connect(self._on_overlay_cancelled)
         self.overlay.grab_failed.connect(self._on_grab_failed)
+        self.overlay.gif_requested.connect(self.start_gif_recording)
+        self.gif_recorder.finished.connect(self._on_gif_finished)
+        self.gif_recorder.state_changed.connect(self._on_gif_state_changed)
+        self.gif_recorder.failed.connect(lambda message: self.toast.pop(message, duration=3200))
+        self.pin_manager.notice.connect(lambda message: self.toast.pop(message, duration=1600))
+        self.pin_manager.image_copied.connect(self._on_pin_image_copied)
 
         self.tray.screenshot.connect(self.start_screenshot)
         self.tray.translate_selection.connect(self.translate_selection)
@@ -573,7 +591,7 @@ class SelectionToolsApp(QObject):
     def _install_hooks(self) -> None:
         self.hooks.set_hotkeys(
             [
-                ("screenshot", str(self.cfg.get("hotkey", "ctrl+alt+z"))),
+                ("screenshot", str(self.cfg.get("hotkey", "f1"))),
                 ("translate_selection", str(self.cfg.get("translate_hotkey", "ctrl+alt+t"))),
             ]
         )
@@ -612,6 +630,10 @@ class SelectionToolsApp(QObject):
 
         self.tray.refresh(styles.is_light())
         self.tray.sync_theme(mode)
+        try:
+            self.pin_manager.refresh_theme()
+        except Exception:
+            logger.debug("刷新贴图主题失败", exc_info=True)
         logger.info("主题已切换为 %s（模式 %s）", name, mode)
         trace(f"主题切换 -> {name} (模式 {mode})")
         if save:
@@ -821,8 +843,10 @@ class SelectionToolsApp(QObject):
                 self._copy_image = None
                 self.contact_dsh_image(QPixmap.fromImage(image), anchor)
                 return
-            self.toast.pop("剪贴板里的图片读不出来，可改用截图翻译（Ctrl+Alt+Z）",
-                           anchor, duration=2800)
+            self.toast.pop(
+                f"剪贴板里的图片读不出来，可改用截图翻译（{hotkey_display(str(self.cfg.get('hotkey', 'f1')))}）",
+                anchor, duration=2800,
+            )
             return
         files = list(read.files)
         if not files:
@@ -852,6 +876,30 @@ class SelectionToolsApp(QObject):
         self._contact_dsh_dialog(text=note, pixmap=None, files=sendable, anchor=anchor)
 
     # -------------------------------------------------------------- 划词流程
+    def _auxiliary_windows(self) -> list[QWidget]:
+        """本次新增的顶层窗口（贴图 / 截图编辑器 / GIF 录制条与结果窗）。
+
+        点外部收起、坐标判 own window、事件目标判 own float 三处共用同一份清单，
+        避免只在其中一处登记导致混合 DPI 下点新窗口被当成点了外部。
+        """
+        windows: list[QWidget] = []
+        pin_manager = getattr(self, "pin_manager", None)
+        if pin_manager is not None:
+            try:
+                windows.extend(pin_manager.pins())
+            except Exception:
+                pass
+        recorder = getattr(self, "gif_recorder", None)
+        if recorder is not None:
+            try:
+                windows.extend(recorder.windows())
+            except Exception:
+                pass
+        editor = getattr(self, "_editor", None)
+        if editor is not None:
+            windows.append(editor)
+        return windows
+
     def _own_window_at(self, point: QPoint) -> bool:
         """point 必须是逻辑坐标（Qt 坐标系）。"""
         for widget in (
@@ -859,6 +907,7 @@ class SelectionToolsApp(QObject):
             self.settings_window, self.hub_window, self.notes_window, self.toast, self.overlay,
             self.desk_widget,
             *self.ball.windows,
+            *self._auxiliary_windows(),
         ):
             if widget.isVisible() and widget.frameGeometry().contains(point):
                 return True
@@ -934,6 +983,7 @@ class SelectionToolsApp(QObject):
             self.settings_window, self.hub_window, self.notes_window, self.toast, self.overlay,
             self.desk_widget,
             *self.ball.windows,
+            *self._auxiliary_windows(),
         ):
             if window is own:
                 return True
@@ -989,7 +1039,8 @@ class SelectionToolsApp(QObject):
         # 记录 / 设置 / 待办·日历·收藏 是我们自己的交互窗口，点它们不算"点外部"；
         # 悬浮球也一样（球是常驻的，点它上面的任何地方都不该触发收起）
         for window in (self.records_window, self.settings_window, self.hub_window,
-                       self.notes_window, self.desk_widget, *self.ball.windows):
+                       self.notes_window, self.desk_widget, *self.ball.windows,
+                       *self._auxiliary_windows()):
             if window.isVisible() and window.frameGeometry().contains(point):
                 return False
 
@@ -1457,6 +1508,13 @@ class SelectionToolsApp(QObject):
     def start_screenshot(self) -> None:
         if self.overlay.isVisible():
             return
+        if self._editor is not None and self._editor.isVisible():
+            logger.info("截图标注窗口开着，忽略这次截图请求")
+            return
+        if self.gif_recorder.state != "idle":
+            logger.info("正在录制/编码 GIF，忽略这次截图请求")
+            self.toast.pop("正在处理 GIF 录制，请先完成当前录制", duration=1800)
+            return
         if getattr(self, "_dialog_open", False) or QApplication.activeModalWidget() is not None:
             # 模态框开着时不进截图。QDialog.exec() 是嵌套事件循环，全局热键与 IPC 命令
             # 在里面照跑；这时弹出的全屏遮罩会被 application-modal 挡在下面，键鼠全被
@@ -1495,6 +1553,12 @@ class SelectionToolsApp(QObject):
         # 那一刻它会回报一次"点在浮窗外面"，把下面刚弹出的结果面板连请求一起关掉。
         # 历史上这就是"点了截图翻译什么都没弹出来"的成因，这里给一个很短的免疫窗口。
         self._ignore_dismiss_until = time.time() + 0.4
+        if action == "edit":
+            self.open_screenshot_editor(pixmap)
+            return
+        if action == "pin":
+            self._pin_screenshot(pixmap)
+            return
         if action == "copy":
             before = clipboard_sequence()
             # 这次写图是我们自己干的：剪贴板轮询不要把它当成"外部截图工具的新图"
@@ -1528,6 +1592,75 @@ class SelectionToolsApp(QObject):
         self.panel.present("ocr", source="[截图]", image=pixmap, anchor=QCursor.pos())
         job = self.client.run_image(self._to_png(pixmap))
         self._attach(job)
+
+    # ------------------------------------------------------------------ 标注 / 贴图 / GIF
+    def open_screenshot_editor(self, pixmap) -> None:
+        """打开截图标注编辑器（标注后可复制 / 保存 / 钉桌面 / 翻译 / 取字）。"""
+        if self._editor is not None:
+            try:
+                self._editor.close()
+            except Exception:
+                logger.debug("关闭旧截图编辑器失败", exc_info=True)
+            self._editor = None
+        try:
+            editor = ScreenshotEditor(pixmap)
+        except Exception as exc:
+            logger.exception("打开截图标注窗口失败")
+            self.toast.pop(f"打开截图标注失败：{exc}", duration=2800)
+            return
+        editor.finished.connect(self._on_editor_finished)
+        editor.cancelled.connect(self._on_editor_cancelled)
+        self._editor = editor
+        editor.show()
+        editor.raise_()
+        editor.activateWindow()
+
+    def _on_editor_finished(self, pixmap, action: str) -> None:
+        self._editor = None
+        if action == "pin":
+            self._pin_screenshot(pixmap)
+            return
+        self._on_screenshot(pixmap, action)
+
+    def _on_editor_cancelled(self) -> None:
+        self._editor = None
+
+    def _pin_screenshot(self, pixmap) -> None:
+        try:
+            self.pin_manager.add_pin(pixmap)
+            self.toast.pop("已钉在桌面（拖动移动 · 边角缩放 · Esc 关闭）", duration=2200)
+        except Exception as exc:
+            logger.exception("钉在桌面失败")
+            self.toast.pop(f"钉在桌面失败：{exc}", duration=2800)
+
+    def _on_pin_image_copied(self) -> None:
+        """贴图里 Ctrl+C / 右键复制也是写剪贴板：别让自己的轮询把它当成外部新图弹条。"""
+        try:
+            self._clip_ignore_until = time.time() + 1.5
+            self._clip_seq = clipboard_sequence()
+        except Exception:
+            logger.debug("屏蔽粘贴板图片轮询失败", exc_info=True)
+
+    def start_gif_recording(self, region) -> None:
+        if self.gif_recorder.state != "idle":
+            self.toast.pop("已有 GIF 录制在进行中", duration=1600)
+            return
+        self._ignore_dismiss_until = time.time() + 0.4
+        self.toolbar.hide_toolbar()
+        self.panel.hide()
+        if not self.gif_recorder.start(region):
+            logger.info("GIF 录制未能开始：%sx%s", region.width(), region.height())
+
+    def _on_gif_finished(self, path: str) -> None:
+        try:
+            name = Path(path).name
+        except Exception:
+            name = str(path)
+        self.toast.pop(f"GIF 已保存：{name}", duration=2600)
+
+    def _on_gif_state_changed(self, state: str) -> None:
+        if state == "encoding":
+            self.toast.pop("正在生成 GIF…", duration=1800)
 
     @staticmethod
     def _to_png(pixmap) -> bytes:
@@ -1657,7 +1790,7 @@ class SelectionToolsApp(QObject):
         """
         text = self.toolbar.selection or self._last_selection
         anchor = QCursor.pos()
-        # 图片复制弹窗（2026-11-25）：六个按钮就是截图浮层操作条的那六个，
+        # 图片复制弹窗（2026-11-25）：保留截图浮层原有的六个常用按钮（不含 0.8.0 新增的标注/贴图/GIF），
         # 这里把动作名转成截图动作，统一走 _on_screenshot
         # （翻译 / 仅取文字 / 记录 / 复制图片 / 保存图片 / 联系大肥鱼）。
         if getattr(self.toolbar, "copy_kind", "") == "image" and name in (
@@ -3072,6 +3205,14 @@ class SelectionToolsApp(QObject):
 
         _safe_step("保存球位置", self.ball.save_position)
         _safe_step("保存小组件位置", self.desk_widget.save_position)
+        def _close_editor() -> None:
+            if self._editor is not None:
+                self._editor.close()
+                self._editor = None
+
+        _safe_step("关闭截图编辑器", _close_editor)
+        _safe_step("停止 GIF 录制", self.gif_recorder.shutdown)
+        _safe_step("保存贴图状态", self.pin_manager.shutdown)
         _safe_step("保存配置", self.cfg.save)
         _safe_step("停主题监听", self.theme_watcher.stop)
         _safe_step("卸载全局钩子", self.hooks.stop)

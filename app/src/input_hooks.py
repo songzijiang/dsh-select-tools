@@ -14,7 +14,7 @@ from ctypes import wintypes
 from PySide6.QtCore import QObject, Signal
 
 from .input_state import clipboard_write_chord, modifier_flags, note_user_clipboard_write
-from .utils import hotkey_display, logger, parse_hotkey
+from .utils import hotkey_display, is_modifier_free_key, logger, parse_hotkey
 
 IS_WINDOWS = os.name == "nt" and sys.platform == "win32"
 
@@ -312,6 +312,9 @@ class InputHooks(QObject):
         self._press_own = False
 
         self._hotkeys: list[tuple[str, dict]] = []
+        #: 已被本程序吞掉的按键（keydown 返回 1 拦截，keyup 也要跟着吞一次，
+        #: 免得前台应用只认 keyup 时仍然触发，例如 F1 帮助）。
+        self._consumed_vks: set[int] = set()
 
     # ------------------------------------------------------------------ 配置
     def set_hotkeys(self, pairs: list[tuple[str, str]]) -> list[str]:
@@ -333,8 +336,9 @@ class InputHooks(QObject):
                 problem = "格式不对（正确写法如 ctrl+alt+z）"
             elif vk_names and vk_names.get(spec["key"]) is None:
                 problem = f"不认识的键名 {spec['key']!r}"
-            elif not any(spec.get(k) for k in ("ctrl", "alt", "shift", "win")):
-                problem = "至少要有一个修饰键（Ctrl/Alt/Shift/Win）"
+            elif not any(spec.get(k) for k in ("ctrl", "alt", "shift", "win")) \
+                    and not is_modifier_free_key(spec["key"]):
+                problem = "至少要有一个修饰键（F1–F24 可单独使用）"
             if problem:
                 rejected.append(f"{combo or '(空)'}：{problem}")
                 if name in previous:
@@ -505,13 +509,36 @@ class InputHooks(QObject):
         if code >= 0:
             try:
                 data = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                if not (data.flags & LLKHF_INJECTED) and int(wparam) in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                    self._handle_key(int(data.vkCode))
+                if self._process_key_event(
+                    int(wparam), int(data.vkCode), bool(data.flags & LLKHF_INJECTED)
+                ):
+                    return 1
             except Exception:
                 pass
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
-    def _handle_key(self, vk: int) -> None:
+    def _process_key_event(self, message: int, vk: int, injected: bool = False) -> bool:
+        """低级键盘钩子的按键处理；返回 True 表示拦截（不再传给前台应用）。"""
+        if injected:
+            return False
+        if message in (WM_KEYDOWN, WM_SYSKEYDOWN):
+            repeated = vk in self._consumed_vks
+            matched = self._handle_key(vk)
+            if matched or repeated:
+                # 命中全局快捷键：把这一次按键从系统消息队列里吃掉，不让前台应用
+                # 同时收到（否则默认的 F1 会弹出帮助页 / 命令面板，甚至被截进图里）。
+                # 按住不放的自动重复也继续吞掉。
+                self._consumed_vks.add(vk)
+                return True
+        elif message in (WM_KEYUP, WM_SYSKEYUP):
+            # keydown 吞了，keyup 也要跟着吞一次（有些程序只响应 keyup）。
+            if vk in self._consumed_vks:
+                self._consumed_vks.discard(vk)
+                return True
+        return False
+
+    def _handle_key(self, vk: int) -> bool:
+        """处理一次 keydown；返回 True 表示命中注册的快捷键（调用方应拦截按键）。"""
         import time
 
         # 先认"用户自己按了复制/剪切"（Ctrl+C / Ctrl+X / Ctrl+Insert）：
@@ -523,10 +550,10 @@ class InputHooks(QObject):
             self.clipboard_copied.emit()
 
         if not self._hotkeys:
-            return
+            return False
         now = time.time()
         if now - self._last_hotkey_time < 0.35:
-            return
+            return False
         # 修饰键状态统一走 input_state：注入侧（send_ctrl_c）与判定侧必须
         # 用同一套读法，否则"我们以为用户没按 Ctrl、用户其实按着"这种错位
         # 会让快捷键和划词互相打架。
@@ -543,11 +570,12 @@ class InputHooks(QObject):
                 and spec["alt"] == alt
                 and spec["shift"] == shift
                 and spec["win"] == win
-                and (ctrl or alt or shift or win)
+                and (ctrl or alt or shift or win or is_modifier_free_key(spec["key"]))
             ):
                 self._last_hotkey_time = now
                 self.hotkey.emit(name)
-                return
+                return True
+        return False
 
 
 def register_global_hotkeys(hwnd: int, pairs: list[tuple[str, str]]) -> list[str]:

@@ -2,7 +2,7 @@
 """截图选区浮层：冻结屏幕、拖拽选区、选区操作按钮。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -17,7 +17,7 @@ from . import styles
 from .components import apply_shadow  # noqa: F401  (统一引入，便于后续扩展)
 from .utils import logger
 
-HINT_TEXT = "拖动鼠标框选要翻译的区域 · Esc 取消 · 松开后点选操作 · 双击选区复制 · Ctrl+C 复制截图"
+HINT_TEXT = "拖动框选 · Esc 取消 · 双击复制 · Ctrl+C 复制 · Ctrl+A 全屏 · C 复制光标色值"
 
 #: 截图操作条上的动作 -> 划词工具栏的动作名（取品牌色与文字色用）。
 #: 两者共用一套品牌色（styles.BRAND）与文字色（styles.action_text_color），
@@ -33,6 +33,9 @@ CHIP_ACTION_KEYS: dict[str, str] = {
     # 两个绿按钮挨在一起分不清，改用它自己的黄色。
     "save": "screenshot",
     "chat": "chat",
+    "edit": "panel",
+    "pin": "open-link",
+    "gif": "record",
 }
 
 #: 操作条的外观与划词工具栏**完全对齐**：一整块主题色卡片（同 QWidget#Root 的配色与
@@ -58,6 +61,8 @@ class ScreenshotOverlay(QWidget):
     """全屏截图选区控件。"""
 
     captured = Signal(QPixmap, str)     # 图片, 后续动作
+    #: 「录制 GIF」：不裁剪图片，把选区在屏幕上的全局逻辑坐标交出去实时抓帧。
+    gif_requested = Signal(QRect)
     cancelled = Signal()
     #: 取景本身就失败了（区别于"用户按 Esc 取消"）——控制器据此提示用户
     grab_failed = Signal()
@@ -94,6 +99,11 @@ class ScreenshotOverlay(QWidget):
         #: 已按下、还没松开的操作条按钮 (动作, 胶囊矩形)。动作在**抬起**时执行。
         self._pressed_button: tuple[str, QRect] | None = None
         self._background_dpr = 1.0
+        #: 取色（C 键）后在光标旁显示的色值，1.4 秒后自动清除。
+        self._color_badge = ""
+        self._color_badge_pos = QPoint()
+        #: 提示条实际绘制的外框（被操作条挡住时不画，留空矩形）。
+        self._hint_box = QRect()
 
     # ------------------------------------------------------------------ 启动
     def begin(self) -> bool:
@@ -123,6 +133,9 @@ class ScreenshotOverlay(QWidget):
         self._pending_double_copy = False
         self._pressed_button = None
         self._hover_button = -1
+        self._color_badge = ""
+        self._color_badge_pos = QPoint()
+        self._hint_box = QRect()
         self.showFullScreen()
         self.raise_()
         self.activateWindow()
@@ -164,6 +177,7 @@ class ScreenshotOverlay(QWidget):
             self._draw_crosshair(painter, self._current)
 
         self._draw_hint(painter, selection)
+        self._draw_color_badge(painter)
         painter.end()
 
     def _current_selection(self) -> QRect:
@@ -225,6 +239,9 @@ class ScreenshotOverlay(QWidget):
             ("截图翻译", "translate", True),
             ("仅取文字", "text", False),
             ("记录", "record", False),
+            ("标注", "edit", False),
+            ("钉在桌面", "pin", False),
+            ("录制 GIF", "gif", False),
             ("复制图片", "copy", False),
             ("保存图片", "save", False),
             ("发给 DSH", "chat", False),
@@ -289,44 +306,74 @@ class ScreenshotOverlay(QWidget):
         gap = CHIP_GAP
         height = CHIP_HEIGHT
         widths = [metrics.horizontalAdvance(label) + 22 for label, _action, _primary in specs]
-        total = sum(widths) + gap * (len(specs) - 1)
-        # 卡片比按钮行大一圈内边距；位置收敛按**卡片**算，免得卡片贴着屏幕边缘。
-        card_width = total + CARD_PAD_X * 2
-        card_height = height + CARD_PAD_Y * 2
+        # 按钮从 6 个增加到 9 个：窄屏（或小选区所在的小屏）一行放不下就换行。
+        # 仍按卡片外框收敛位置，免得卡片被屏幕边缘裁掉。
+        max_inner = max(100, self.width() - 20 - CARD_PAD_X * 2)
+        rows: list[list[tuple[str, str, bool, int]]] = []
+        row: list[tuple[str, str, bool, int]] = []
+        row_width = 0
+        for spec, width in zip(specs, widths):
+            if row and row_width + gap + width > max_inner:
+                rows.append(row)
+                row = []
+                row_width = 0
+            if row:
+                row_width += gap
+            row.append((spec[0], spec[1], spec[2], width))
+            row_width += width
+        if row:
+            rows.append(row)
+        inner_width = max(
+            sum(item[3] for item in current) + gap * (len(current) - 1) for current in rows
+        )
+        card_width = min(self.width() - 20, inner_width + CARD_PAD_X * 2)
+        card_height = len(rows) * height + (len(rows) - 1) * gap + CARD_PAD_Y * 2
         left = selection.left()
         top = selection.bottom() + 10
-        if top + card_height > self.height() - 10:
-            top = max(10, selection.top() - card_height - 10)
         if left + card_width > self.width() - 10:
-            left = max(10, self.width() - card_width - 10)
+            left = self.width() - card_width - 10
+        left = max(10, left)
+        if top + card_height > self.height() - 10:
+            above = selection.top() - card_height - 10
+            if above >= 10:
+                top = above
+            else:
+                # 上下都放不下（小屏 / 近全屏选区）：贴着屏幕下沿，允许与选区重叠，
+                # 至少保证所有按钮完整可见。双击选区空白处仍然按“选区内”处理；
+                # 落在卡片上的双击仍由 on_bar / _card_rect 守卫挡住。
+                top = max(10, min(self.height() - 10 - card_height, top))
 
         card = QRect(left, top, card_width, card_height)
         self._card_rect = QRect(card)
         self._draw_card(painter, card)
 
         self._buttons = []
-        x = card.left() + CARD_PAD_X
         y = card.top() + CARD_PAD_Y
-        for index, ((label, action, primary), width) in enumerate(zip(specs, widths)):
-            box = QRect(x, y, width, height)
-            self._buttons.append((box, label, action))
-            hovered = index == self._hover_button
-            # 底色与描边都照 Chip：常态统一淡底（主按钮深一档）无描边，悬浮才有。
-            fill = self._chip_fill(action, hovered=hovered, primary=primary)
-            if fill is not None:
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(fill)
-                painter.drawRoundedRect(box, CHIP_RADIUS, CHIP_RADIUS)
-            if hovered:
-                painter.setPen(QPen(styles.qc(self._chip_base(action), 0.45), 1))
-                painter.setBrush(Qt.NoBrush)
-                painter.drawRoundedRect(box.adjusted(0, 0, -1, -1), CHIP_RADIUS, CHIP_RADIUS)
-            # 悬浮时深色主题用纯白（底色是彩色的），浅色主题仍用深一档的动作色 —— 同 Chip
-            text_color = QColor("#ffffff") if (hovered and not styles.is_light()) \
-                else self._chip_text_color(action)
-            painter.setPen(text_color)
-            painter.drawText(box, Qt.AlignCenter, label)
-            x += width + gap
+        index = 0
+        for current in rows:
+            x = card.left() + CARD_PAD_X
+            for label, action, primary, width in current:
+                box = QRect(x, y, width, height)
+                self._buttons.append((box, label, action))
+                hovered = index == self._hover_button
+                # 底色与描边都照 Chip：常态统一淡底（主按钮深一档）无描边，悬浮才有。
+                fill = self._chip_fill(action, hovered=hovered, primary=primary)
+                if fill is not None:
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(fill)
+                    painter.drawRoundedRect(box, CHIP_RADIUS, CHIP_RADIUS)
+                if hovered:
+                    painter.setPen(QPen(styles.qc(self._chip_base(action), 0.45), 1))
+                    painter.setBrush(Qt.NoBrush)
+                    painter.drawRoundedRect(box.adjusted(0, 0, -1, -1), CHIP_RADIUS, CHIP_RADIUS)
+                # 悬浮时深色主题用纯白（底色是彩色的），浅色主题仍用深一档的动作色 —— 同 Chip
+                text_color = QColor("#ffffff") if (hovered and not styles.is_light()) \
+                    else self._chip_text_color(action)
+                painter.setPen(text_color)
+                painter.drawText(box, Qt.AlignCenter, label)
+                x += width + gap
+                index += 1
+            y += height + gap
 
     def _draw_hint(self, painter: QPainter, selection: QRect) -> None:
         font = styles.font(10)
@@ -335,6 +382,12 @@ class ScreenshotOverlay(QWidget):
         width = metrics.horizontalAdvance(HINT_TEXT) + 28
         height = metrics.height() + 16
         box = QRect((self.width() - width) // 2, self.height() - height - 26, width, height)
+        # 全屏 / 近底选区时操作条会贴到屏幕下沿，和底部提示条重叠：以操作条为先，
+        # 重叠时不画提示条，免得盖住按钮文字（按钮仍可点，只是被遮住看不清）。
+        if selection.isValid() and self._card_rect.isValid() and self._card_rect.intersects(box):
+            self._hint_box = QRect()
+            return
+        self._hint_box = QRect(box)
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(15, 20, 32, 236))
         painter.drawRoundedRect(box, 12, 12)
@@ -344,6 +397,58 @@ class ScreenshotOverlay(QWidget):
         # 提示条始终是深色半透明底，文字固定浅色确保深浅主题下都清晰可读
         painter.setPen(QColor("#eef2ff"))
         painter.drawText(box, Qt.AlignCenter, HINT_TEXT)
+
+    def _draw_color_badge(self, painter: QPainter) -> None:
+        if not self._color_badge:
+            return
+        text = f"已复制 {self._color_badge}"
+        font = styles.font(10)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        width = metrics.horizontalAdvance(text) + 24
+        height = metrics.height() + 12
+        x = self._color_badge_pos.x() + 14
+        if x + width > self.width() - 8:
+            x = self._color_badge_pos.x() - width - 14
+        x = max(6, min(self.width() - width - 6, x))
+        y = self._color_badge_pos.y() + 18
+        y = max(6, min(self.height() - height - 6, y))
+        box = QRect(int(x), int(y), int(width), int(height))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(12, 14, 20, 238))
+        painter.drawRoundedRect(box, 8, 8)
+        painter.setPen(QPen(QColor(255, 255, 255, 44), 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(box.adjusted(0, 0, -1, -1), 8, 8)
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(box, Qt.AlignCenter, text)
+
+    def _copy_cursor_color(self) -> None:
+        """C 键：复制鼠标所在像素的十六进制颜色（Snow Shot 同款取色）。"""
+        if self._background is None or self._background.isNull():
+            return
+        if self._current.isNull():
+            return
+        ratio = self._background_dpr or 1.0
+        px = int(max(0, min(self.width() - 1, self._current.x())) * ratio)
+        py = int(max(0, min(self.height() - 1, self._current.y())) * ratio)
+        px = max(0, min(self._background.width() - 1, px))
+        py = max(0, min(self._background.height() - 1, py))
+        color = self._background.toImage().pixelColor(px, py)
+        value = color.name(QColor.HexRgb).upper()
+        try:
+            QGuiApplication.clipboard().setText(value)
+        except Exception:
+            logger.warning("复制色值失败", exc_info=True)
+            return
+        self._color_badge = value
+        self._color_badge_pos = QPoint(self._current)
+        QTimer.singleShot(1400, self._clear_color_badge)
+        self.update()
+
+    def _clear_color_badge(self) -> None:
+        self._color_badge = ""
+        self.update()
 
     # ------------------------------------------------------------------ 交互
     def mousePressEvent(self, event):  # noqa: N802
@@ -512,6 +617,21 @@ class ScreenshotOverlay(QWidget):
         elif key == Qt.Key_C and event.modifiers() & Qt.ControlModifier:
             if self._selection.isValid():
                 self._finish("copy")
+        elif key == Qt.Key_A and event.modifiers() & Qt.ControlModifier:
+            # 全屏选区：不用拖，Ctrl+A 后直接点操作条或双击/ Ctrl+C。
+            self._selection = QRect(self.rect())
+            self._buttons = []
+            self._card_rect = QRect()
+            self._selecting = False
+            self._drag_started = False
+            self._press_in_selection = False
+            self._pending_double_copy = False
+            self._pressed_button = None
+            self._hover_button = -1
+            self.setCursor(Qt.CrossCursor)
+            self.update()
+        elif key == Qt.Key_C and not event.modifiers():
+            self._copy_cursor_color()
         else:
             super().keyPressEvent(event)
 
@@ -531,6 +651,16 @@ class ScreenshotOverlay(QWidget):
         return cropped
 
     def _finish(self, action: str) -> None:
+        if action == "gif":
+            if not self._selection.isValid():
+                self._cancel()
+                return
+            region = QRect(self._selection).translated(self.geometry().topLeft())
+            self.hide()
+            self._release_background()
+            logger.info("开始录制 GIF 区域 %sx%s", region.width(), region.height())
+            self.gif_requested.emit(region)
+            return
         pixmap = self._crop()
         self.hide()
         if pixmap is None or pixmap.isNull():
@@ -559,3 +689,5 @@ class ScreenshotOverlay(QWidget):
         self._pending_double_copy = False
         self._pressed_button = None
         self._hover_button = -1
+        self._color_badge = ""
+        self._hint_box = QRect()

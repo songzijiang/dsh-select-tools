@@ -186,15 +186,22 @@ def main() -> int:
     labels = [label for _box, label, _action in overlay._buttons]
     actions = [action for _box, _label, action in overlay._buttons]
     # 2026-11-23：「记录」取代「备注」，排在主按钮之后、复制之前
+    # 2026-12-21：新增「标注 / 钉在桌面 / 录制 GIF」，共 9 个按钮（窄屏会换行）
     check("截图操作条按钮齐全",
-          labels == ["截图翻译", "仅取文字", "记录", "复制图片", "保存图片", "联系大肥鱼"],
+          labels == ["截图翻译", "仅取文字", "记录", "标注", "钉在桌面", "录制 GIF",
+                     "复制图片", "保存图片", "发给 DSH"],
           "、".join(labels))
     check("截图操作条最后一项是「联系大肥鱼」（动作 chat）", actions[-1] == "chat", str(actions))
     check("截图按钮高度与工具栏一致（28）", bool(boxes) and all(b.height() == 28 for b in boxes),
           "、".join(str(b.height()) for b in boxes))
-    check("截图按钮间距与工具栏一致（2）",
-          len(boxes) >= 2 and all(boxes[i + 1].left() - boxes[i].right() - 1 == 2 for i in range(len(boxes) - 1)),
-          "、".join(str(boxes[i + 1].left() - boxes[i].right() - 1) for i in range(len(boxes) - 1)))
+    same_row_gaps = [
+        boxes[i + 1].left() - boxes[i].right() - 1
+        for i in range(len(boxes) - 1)
+        if boxes[i].center().y() == boxes[i + 1].center().y()
+    ]
+    check("截图按钮间距与工具栏一致（2，同行）",
+          bool(same_row_gaps) and all(gap == 2 for gap in same_row_gaps),
+          "、".join(str(gap) for gap in same_row_gaps))
     toolbar.repaint()
     app.processEvents()
     # 按**动作名**取：按钮文字随模式变（普通划词是「对话」，复制弹窗才是「联系大肥鱼」）

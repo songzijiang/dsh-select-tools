@@ -3,7 +3,7 @@
 **一个插件，两半功能：**
 
 1. **划词工具**（Python + PySide6 常驻进程）：屏幕右沿的悬浮球、划词工具栏、截图翻译、
-   润色 / 记录 / 对话 / 联系大肥鱼、划词笔记、桌面小组件；
+   截图标注 / 桌面贴图 / GIF 录制、润色 / 记录 / 对话 / 联系大肥鱼、划词笔记、桌面小组件；
 2. **日历 · 待办 · 收藏**：dsh 侧栏的一个面板（CalDAV 行程 + WebDAV 双向同步的待办与
    收藏），外加四个 agent 工具；「联系人生日」日历里的事件可以直接改对应联系人资料。
 
@@ -41,7 +41,8 @@ dsh 启动时插件把 Python 进程拉起来，退出时收掉；**没有自己
 **前置条件**：Windows 环境、Node.js 20+、Python 3（`pythonw` 在 `PATH` 中，或在 `cordis.patch.yml` 指定 `pythonPath`）。划词工具本体随包分发，需先安装 Python 依赖：
 
 ```powershell
-pip install PySide6 requests
+pip install PySide6 requests Pillow
+# Pillow：截图「录制 GIF」的编码依赖；不录 GIF 时缺了也不影响其它功能
 # 可选：如需划词「朗读」使用 Edge 在线语音（免 API Key）
 pip install edge-tts
 ```
@@ -148,6 +149,19 @@ Python 侧优先采用它 —— 否则插件写的命令与 Python 轮询的目
   同义词 + 辨析 + 例句，并自动收录进**单词本**（`<工作空间>/wordbook.json`，**按词典原形收录**：
   running / runs / ran 都归到 run，同词累加查询次数、另记选中形式）；设置 → 单词本里可导出
   按次数排序的背诵用 Markdown。
+* **截图增强**（2026-12-21，0.8.0）：默认截图快捷键改为 **F1**（可单独按；设置页仍可改，
+  旧配置里仍是旧默认 `ctrl+alt+z` 的会一次性迁移为 F1，用户自定义的其它快捷键不变）。
+  框选后的操作条新增「标注 / 钉在桌面 / 录制 GIF」：
+  - **标注**：文字、矩形、椭圆、箭头、画笔、荧光笔、马赛克、序号，色板与线宽，撤销 / 重做；
+    完成后可复制并关闭、保存 PNG、钉在桌面、翻译或取字。
+  - **钉在桌面**：置顶贴图可拖动、拖四角 / 四边等比缩放、滚轮缩放；`Esc`、双击或悬停 ✕ 关闭，
+    `Ctrl+C` 复制，右键可另存为 / 恢复原始大小。贴图和位置存在 `%LOCALAPPDATA%\SelectTools\pins\`
+    与 `pins.json`，重启后自动恢复所有未手动关闭的贴图（只在手动关闭时删除）。
+  - **录制 GIF**：选区开始录制，控制条可暂停 / 继续 / 完成 / 取消（`Enter` 完成、`Esc` 取消、
+    `Space` 暂停）；默认 10fps、最长 20 秒（`config.json` 的 `gif_fps` / `gif_max_seconds` 可调）。
+    后台用 Pillow 编码成循环 GIF 存到 `captures\record-*.gif`，结束后有预览窗可打开文件夹或复制路径。
+  - **取色 / 全屏**：截图浮层按 `Ctrl+A` 选中整屏；按 `C` 复制光标处色值（如 `#20303F`）并提示。
+  - 双击选区自动复制到剪贴板保留。
 * **记录**（2026-11-23 顶替原来的「备注」）：点它，模型判断这段内容该进
   **待办 / 日历 / 收藏** 的哪一格（可以同时进多处，也可以都不进），然后自动写下去；
   结果窗里会显示判断依据与「已记录：待办 1 条、日历（个人）」。截图操作条上也有
@@ -202,7 +216,7 @@ Python 侧优先采用它 —— 否则插件写的命令与 Python 轮询的目
   client 半边在 1 秒内轮询到并 `location.reload()`。**只重载界面，不重启 dsh**。
 * **重启划词工具**：悬浮球右键菜单 →「重启划词工具」—— 走 IPC 请插件的 supervisor
   先停旧进程再拉起（约 2~5 秒后球自己回来，不影响 dsh 的会话与任务）。
-* **截图翻译**：全局快捷键 `Ctrl+Alt+Z`；翻译选中文字：`Ctrl+Alt+T`。
+* **截图翻译**：全局快捷键默认 `F1`；翻译选中文字默认 `Ctrl+Alt+T`。
   框选后除了点「复制图片」，还可以按 `Ctrl+C` 或**在选区内双击**：双击选区会直接关闭
   截图浮层并把选中的图片写进剪贴板。
 * **命令入口**（在 dsh 输入框里）：
@@ -372,7 +386,12 @@ python tools\window_drag_test.py      # 弹窗拖动 + 「对话」每次新开�
 python tools\settings_wheel_test.py   # 设置页滚轮
 python tools\settings_layout_test.py  # 设置页布局
 python tools\functional_test.py       # 工具栏/动作链路/面板/记录/截图/设置
-python tools\screenshot_double_click_test.py # 截图浮层：双击选区＝复制图片并关窗（45 项）
+python tools\screenshot_double_click_test.py # 截图浮层：双击复制 + 新入口 + 取色/全屏（56 项）
+python tools\screenshot_editor_test.py # 截图标注编辑器：图形/文字/马赛克/撤销重做/导出（55 项）
+python tools\pin_window_test.py       # 桌面贴图：拖动/等比缩放/关闭/重启恢复（36 项）
+python tools\gif_recorder_test.py     # 选区 GIF 录制与 Pillow 编码（38 项）
+python tools\screenshot_hotkey_test.py # 默认 F1 / 旧默认迁移 / 无修饰功能键（39 项）
+python tools\screenshot_features_integration_test.py # 新截图功能的 app 级接线（28 项）
 python tools\ipc_test.py              # 文件通道协议 + 与 lib/ipc.js 的命令字双向比对
 python tools\chat_test.py             # 十个按钮 + 联系大肥鱼 + 球右键「刷新 DSH 界面」
 python tools\quit_stability_test.py   # 退出路径栈溢出回归
