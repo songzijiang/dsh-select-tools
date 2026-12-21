@@ -220,7 +220,7 @@ def main() -> int:
     save(settings, "06-settings")
 
     # 7. 截图浮层
-    overlay = ScreenshotOverlay()
+    overlay = ScreenshotOverlay(auto_edit=False)
     overlay._background = build_desktop_mock()
     overlay._background_dpr = 1.0
     overlay.setGeometry(0, 0, 900, 560)
@@ -230,7 +230,7 @@ def main() -> int:
     save(overlay, "07-overlay")
 
     # 8. 截图浮层（拖动中）
-    overlay2 = ScreenshotOverlay()
+    overlay2 = ScreenshotOverlay(auto_edit=False)
     overlay2._background = build_desktop_mock()
     overlay2._background_dpr = 1.0
     overlay2.setGeometry(0, 0, 900, 560)

@@ -90,7 +90,8 @@ def main() -> int:
     overlays: list[ScreenshotOverlay] = []
 
     def new_overlay(selection: QRect, dpr: float = 1.0):
-        overlay = ScreenshotOverlay()
+        # 这套回归覆盖的是旧的内联操作条路径（auto_edit=False）；0.9.0 生产默认见 window_picker_test。
+        overlay = ScreenshotOverlay(auto_edit=False)
         overlays.append(overlay)
         width, height = 400, 200
         background = QPixmap(int(width * dpr), int(height * dpr))

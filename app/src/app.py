@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QTimer, Qt, Signal
 from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon, QWidget
 
@@ -551,7 +551,7 @@ class SelectionToolsApp(QObject):
         self.autostart_control.status_changed.connect(self.settings_window.apply_autostart_state)
         self.autostart_control.request_failed.connect(self.settings_window.mark_autostart_unsynced)
 
-        self.overlay.captured.connect(self._on_screenshot)
+        self.overlay.captured.connect(self._on_overlay_captured)
         self.overlay.cancelled.connect(self._on_overlay_cancelled)
         self.overlay.grab_failed.connect(self._on_grab_failed)
         self.overlay.gif_requested.connect(self.start_gif_recording)
@@ -701,6 +701,14 @@ class SelectionToolsApp(QObject):
 
     def _show_copy_popup(self) -> None:
         """按剪贴板里的内容弹复制弹窗：文字走普通工具栏，文件/图片只留「联系大肥鱼」。"""
+        # 截图编辑器 / 贴图里的复制是我们自己的写剪贴板：200ms 后不能再弹旧划词图片工具栏。
+        # 编辑器在着时（比如在文字框里复制）也不拿划词工具栏来打扰截图流程。
+        if time.time() < self._clip_ignore_until:
+            return
+        if self._quitting or self._dialog_open or self.overlay.isVisible():
+            return
+        if self._editor is not None and self._editor.isVisible():
+            return
         if not self.cfg.get("copy_popup_enabled", True):
             return
         if not self.cfg.get("toolbar_enabled", True):
@@ -1508,9 +1516,6 @@ class SelectionToolsApp(QObject):
     def start_screenshot(self) -> None:
         if self.overlay.isVisible():
             return
-        if self._editor is not None and self._editor.isVisible():
-            logger.info("截图标注窗口开着，忽略这次截图请求")
-            return
         if self.gif_recorder.state != "idle":
             logger.info("正在录制/编码 GIF，忽略这次截图请求")
             self.toast.pop("正在处理 GIF 录制，请先完成当前录制", duration=1800)
@@ -1524,6 +1529,16 @@ class SelectionToolsApp(QObject):
             logger.info("已有模态对话框开着，忽略这次截图请求")
             self.toast.pop("先关闭当前对话框再截图", duration=2200)
             return
+        if self._editor is not None:
+            # 0.9.0：F1 永远有反应。编辑窗口开着时再按 F1，先关掉旧编辑（未保存的标注作废）
+            # 重新进入截图，而不是静默忽略（0.8.1 的做法让用户以为热键失灵）。
+            logger.info("重新截图：关闭之前的截图编辑窗口")
+            old_editor = self._editor
+            self._editor = None
+            try:
+                old_editor.close()
+            except Exception:
+                logger.debug("关闭旧截图编辑器失败", exc_info=True)
         self.toolbar.hide_toolbar()
         self.panel.hide()
         QTimer.singleShot(120, self._begin_overlay)
@@ -1548,16 +1563,26 @@ class SelectionToolsApp(QObject):
         logger.warning("截屏失败：抓不到屏幕内容（远程桌面/锁屏/安全软件拦截时常见）")
         self.toast.pop("截屏失败：抓不到屏幕内容（远程桌面或锁屏下常见）", duration=3000)
 
-    def _on_screenshot(self, pixmap, action: str) -> None:
+    def _on_overlay_captured(self, pixmap, action: str) -> None:
+        """截图浮层交来的图：记下它在屏幕上的原始范围，再走统一动作分发。"""
+        region = QRect(getattr(self.overlay, "last_region", QRect()))
+        self._on_screenshot(pixmap, action, capture_region=region if region.isValid() else None)
+
+    def _on_screenshot(self, pixmap, action: str, capture_region=None) -> None:
         # 这次框选手势的鼠标抬起马上就到（钩子是系统级的，看不到"我们刚把浮层藏了"）：
         # 那一刻它会回报一次"点在浮窗外面"，把下面刚弹出的结果面板连请求一起关掉。
         # 历史上这就是"点了截图翻译什么都没弹出来"的成因，这里给一个很短的免疫窗口。
         self._ignore_dismiss_until = time.time() + 0.4
+        region = (
+            QRect(capture_region)
+            if capture_region is not None and QRect(capture_region).isValid()
+            else QRect()
+        )
         if action == "edit":
-            self.open_screenshot_editor(pixmap)
+            self.open_screenshot_editor(pixmap, region)
             return
         if action == "pin":
-            self._pin_screenshot(pixmap)
+            self._pin_screenshot(pixmap, region)
             return
         if action == "copy":
             before = clipboard_sequence()
@@ -1594,40 +1619,74 @@ class SelectionToolsApp(QObject):
         self._attach(job)
 
     # ------------------------------------------------------------------ 标注 / 贴图 / GIF
-    def open_screenshot_editor(self, pixmap) -> None:
-        """打开截图标注编辑器（标注后可复制 / 保存 / 钉桌面 / 翻译 / 取字）。"""
+    def open_screenshot_editor(self, pixmap, capture_region=None) -> None:
+        """打开独立的截图编辑器（自带截图专用工具栏，不再使用划词工具栏）。"""
+        keep_region = (
+            QRect(capture_region)
+            if capture_region is not None and QRect(capture_region).isValid()
+            else QRect()
+        )
         if self._editor is not None:
+            old = self._editor
+            self._editor = None
             try:
-                self._editor.close()
+                old.close()
             except Exception:
                 logger.debug("关闭旧截图编辑器失败", exc_info=True)
-            self._editor = None
         try:
-            editor = ScreenshotEditor(pixmap)
+            # 编辑窗口开在截图所在的那块屏幕上（按选区中心找屏幕，不依赖之后鼠标飘到哪）。
+            target_screen = (
+                QGuiApplication.screenAt(keep_region.center()) if keep_region.isValid() else None
+            )
+            editor = ScreenshotEditor(pixmap, screen=target_screen)
         except Exception as exc:
             logger.exception("打开截图标注窗口失败")
             self.toast.pop(f"打开截图标注失败：{exc}", duration=2800)
             return
         editor.finished.connect(self._on_editor_finished)
         editor.cancelled.connect(self._on_editor_cancelled)
+        #: 这张截图在屏幕上的原始矩形：编辑后「钉在桌面」「录制 GIF」都按原位置 / 原区域处理。
+        editor.capture_region = QRect(keep_region)
         self._editor = editor
+        logger.info("打开截图编辑器：%d×%d，编辑区域=%s", pixmap.width(), pixmap.height(), keep_region)
         editor.show()
         editor.raise_()
         editor.activateWindow()
+        editor.canvas.setFocus()
 
     def _on_editor_finished(self, pixmap, action: str) -> None:
+        editor = self._editor
+        sender = self.sender()
+        if editor is None or (sender is not None and sender is not editor):
+            return
         self._editor = None
+        region = QRect(getattr(editor, "capture_region", QRect()))
+        logger.info("截图编辑完成 -> %s", action)
         if action == "pin":
-            self._pin_screenshot(pixmap)
+            self._pin_screenshot(pixmap, region)
+            return
+        if action == "gif":
+            if region.isValid():
+                # 等编辑窗从桌面合成里消失再抓第一帧，避免把编辑窗残影录进去。
+                QTimer.singleShot(
+                    100, lambda r=QRect(region): self.start_gif_recording(r)
+                )
+            else:
+                self.toast.pop("找不到录制区域，请重新截图", duration=2200)
             return
         self._on_screenshot(pixmap, action)
 
     def _on_editor_cancelled(self) -> None:
+        sender = self.sender()
+        if sender is not None and sender is not self._editor:
+            return
         self._editor = None
+        logger.info("截图编辑已取消")
 
-    def _pin_screenshot(self, pixmap) -> None:
+    def _pin_screenshot(self, pixmap, region=None) -> None:
         try:
-            self.pin_manager.add_pin(pixmap)
+            geometry = QRect(region) if region is not None and QRect(region).isValid() else None
+            self.pin_manager.add_pin(pixmap, geometry=geometry)
             self.toast.pop("已钉在桌面（拖动移动 · 边角缩放 · Esc 关闭）", duration=2200)
         except Exception as exc:
             logger.exception("钉在桌面失败")

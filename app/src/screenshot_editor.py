@@ -265,6 +265,8 @@ class AnnotationCanvas(QWidget):
     """把标注画在图片上并处理鼠标 / 文字输入。"""
 
     changed = Signal()
+    #: 在画布上双击（非文字/序号工具、没有拖出形状）→ 等同复制并关闭。
+    copy_requested = Signal()
 
     def __init__(self, doc: AnnotationDocument, scale: float, parent=None):
         super().__init__(parent)
@@ -274,6 +276,7 @@ class AnnotationCanvas(QWidget):
         self.color = DEFAULT_COLOR
         self.width_value = DEFAULT_WIDTH
         self._draft: dict | None = None
+        self._pending_double_copy = False
         self._press_img: QPointF | None = None
         self._press_widget: QPointF | None = None
         self._text_edit: _InlineText | None = None
@@ -353,6 +356,7 @@ class AnnotationCanvas(QWidget):
             return
         if event.button() != Qt.LeftButton:
             return
+        self._pending_double_copy = False
         if self._text_edit is not None:
             self.commit_text()
         position = event.position()
@@ -397,7 +401,25 @@ class AnnotationCanvas(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event):  # noqa: N802
-        if event.button() != Qt.LeftButton or self._draft is None:
+        if event.button() != Qt.LeftButton:
+            return
+        if self._pending_double_copy and self._draft is None:
+            # 双击的第二下按下时先只挂起，等这次抬起再复制并关窗（不在按下时隐藏，
+            # 否则随后的抬起会穿透到下层窗口）。
+            self._pending_double_copy = False
+            moved = 0.0
+            if self._press_widget is not None:
+                release_pos = event.position()
+                moved = max(
+                    abs(release_pos.x() - self._press_widget.x()),
+                    abs(release_pos.y() - self._press_widget.y()),
+                )
+            self._press_img = self._press_widget = None
+            if moved < 6.0:
+                self.copy_requested.emit()
+            return
+        self._pending_double_copy = False
+        if self._draft is None:
             return
         draft, self._draft = self._draft, None
         kind = draft.get("type")
@@ -419,13 +441,36 @@ class AnnotationCanvas(QWidget):
             self.update()
             return
         if kind in ("pen", "highlight"):
-            if draft.get("points"):
+            # 单击不留点：一次按下就抬手可能只是双击复制的前半段；真正拖动才提交笔迹。
+            moved_widget = 0.0
+            if self._press_widget is not None:
+                release_pos = event.position()
+                moved_widget = max(
+                    abs(release_pos.x() - self._press_widget.x()),
+                    abs(release_pos.y() - self._press_widget.y()),
+                )
+            if len(draft.get("points") or []) >= 2 and moved_widget >= 3.0:
                 self._commit(draft)
         else:
             rect = _op_rect_f(draft)
             if rect.width() >= 2.0 or rect.height() >= 2.0:
                 self._commit(draft)
         self.update()
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        """双击画布 = 复制并关闭（保留 0.7.5 起「双击截图区域复制」的习惯）。
+
+        文字/序号工具本来就用单击输入，不抢它们的双击；其余工具前一次单击没有拖出
+        有效形状（笔迹至少两个点才提交），所以双击时画面里不会留下多余的框或点。
+        """
+        if (event.button() == Qt.LeftButton and self._text_edit is None
+                and self._draft is None and self.tool not in ("text", "step")):
+            self._pending_double_copy = True
+            self._press_widget = QPointF(event.position())
+            self._press_img = self._to_image(self._press_widget)
+            return
+        # 与 QWidget 默认实现一样：不被当作复制时，双击的第二下按一次新的按下处理。
+        self.mousePressEvent(event)
 
     def _commit(self, op: dict) -> None:
         self.doc.add(op)
@@ -543,7 +588,7 @@ class ScreenshotEditor(QWidget):
     finished = Signal(object, str)
     cancelled = Signal()
 
-    def __init__(self, pixmap: QPixmap, parent=None):
+    def __init__(self, pixmap: QPixmap, parent=None, *, screen=None):
         super().__init__(parent)
         if pixmap is None or pixmap.isNull():
             raise ValueError("无效的截图")
@@ -554,10 +599,11 @@ class ScreenshotEditor(QWidget):
         self.setObjectName("EditorRoot")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
-        self.setWindowTitle("截图标注 · Select Tools")
+        self.setWindowTitle("截图工具栏 · Select Tools")
         self.setFocusPolicy(Qt.StrongFocus)
 
-        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if screen is None:
+            screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1440, 900)
         max_canvas_w = max(320, avail.width() - 80)
         max_canvas_h = max(220, avail.height() - 240)
@@ -574,6 +620,7 @@ class ScreenshotEditor(QWidget):
 
         self.canvas = AnnotationCanvas(self.doc, scale, self)
         self.canvas.changed.connect(self._update_history_buttons)
+        self.canvas.copy_requested.connect(lambda: self._finish("copy"))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 8, 12, 8)
@@ -692,7 +739,7 @@ class ScreenshotEditor(QWidget):
         bar.setSpacing(4)
         size = self.doc.base.size()
         self.info_label = QLabel(
-            f"{size.width()} × {size.height()}  ·  Ctrl+Z 撤销 · Ctrl+C / Enter 复制并关闭"
+            f"{size.width()} × {size.height()}  ·  双击画面复制 · Ctrl+Z 撤销"
         )
         self.info_label.setObjectName("Hint")
         bar.addWidget(self.info_label)
@@ -700,6 +747,11 @@ class ScreenshotEditor(QWidget):
         bar.addWidget(self._action_button("关闭", "关闭并放弃这次标注 (Esc)", self._cancel))
         bar.addWidget(self._action_button("取字", "识别标注后图片里的文字", lambda: self._finish("text")))
         bar.addWidget(self._action_button("翻译", "翻译标注后图片里的文字", lambda: self._finish("translate")))
+        bar.addWidget(self._action_button("记录", "识别文字并归档到待办 / 日历 / 收藏", lambda: self._finish("record")))
+        bar.addWidget(self._action_button("发给 DSH", "把标注后的图片交给 DSH 新对话", lambda: self._finish("chat")))
+        bar.addWidget(self._action_button(
+            "录制 GIF", "按原选区录制 GIF（需在截图后立即操作）", lambda: self._finish("gif"),
+        ))
         bar.addWidget(self._action_button("钉在桌面", "把标注后的图片钉在桌面", lambda: self._finish("pin")))
         bar.addWidget(self._action_button("保存", "保存为 PNG (Ctrl+S)", lambda: self._finish("save")))
         bar.addWidget(self._action_button(
@@ -820,3 +872,4 @@ class ScreenshotEditor(QWidget):
             self.canvas.cancel_text()
             self.cancelled.emit()
         super().closeEvent(event)
+        self.deleteLater()

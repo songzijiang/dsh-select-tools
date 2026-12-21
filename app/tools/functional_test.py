@@ -157,7 +157,7 @@ def main() -> int:
             tmp_notes.unlink()
 
     # ---------------------------------------------------------- 5. 截图裁剪
-    overlay = ScreenshotOverlay()
+    overlay = ScreenshotOverlay(auto_edit=False)
     overlay._background = make_image(400, 200)
     overlay._background_dpr = 1.0
     overlay.setGeometry(0, 0, 400, 200)

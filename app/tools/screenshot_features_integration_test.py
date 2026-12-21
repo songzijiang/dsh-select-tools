@@ -54,7 +54,7 @@ class FakeKey:
 
 def main() -> int:
     from PySide6.QtCore import QRect, Qt
-    from PySide6.QtGui import QColor, QPixmap
+    from PySide6.QtGui import QColor, QGuiApplication, QPixmap
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -118,6 +118,21 @@ def main() -> int:
     check("Esc 关闭后贴图记录清空", controller.pin_manager.count == 0
           and json.loads((DATA / "pins.json").read_text(encoding="utf-8")) == [])
 
+    # ------------------------------------------------ 浮层 captured → 记录原选区 → 打开编辑器
+    overlay_region = QRect(50, 60, 220, 130)
+    controller.overlay.last_region = QRect(overlay_region)
+    controller.overlay.captured.emit(pixmap, "edit")
+    app.processEvents()
+    editor = controller._editor
+    check("浮层 captured 经 app 打开编辑器并保留原选区几何",
+          editor is not None and editor.isVisible()
+          and QRect(getattr(editor, "capture_region", QRect())) == overlay_region,
+          str(getattr(editor, "capture_region", None)))
+    if editor is not None:
+        editor._cancel()
+        app.processEvents()
+    check("取消后编辑器与捕获区域引用释放", controller._editor is None)
+
     # ------------------------------------------------ 标注 → 钉桌面（标注后的图）
     controller._on_screenshot(pixmap, "edit")
     app.processEvents()
@@ -162,6 +177,28 @@ def main() -> int:
     else:
         check("编辑器打开（复制测试）", False)
 
+    # 编辑器里 Ctrl+C 之后 200ms 不能弹出旧划词的图片工具栏
+    check("测试前提：旧划词工具栏未显示", not controller.toolbar.isVisible())
+    controller._show_copy_popup()
+    app.processEvents()
+    check("截图编辑器复制后不误弹划词工具栏", not controller.toolbar.isVisible())
+    controller._clip_ignore_until = 0.0
+    controller._on_screenshot(pixmap, "edit")
+    app.processEvents()
+    editor = controller._editor
+    if editor is not None:
+        controller._on_user_copy()
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        check("编辑器开着时 Ctrl+C（比如复制框内文字）也不弹划词工具栏",
+              not controller.toolbar.isVisible())
+        editor._cancel()
+        app.processEvents()
+    else:
+        check("编辑器开着时 Ctrl+C（比如复制框内文字）也不弹划词工具栏", False, "编辑器未打开")
+
     # ------------------------------------------------ 标注 → 保存
     before = set((DATA / "captures").glob("capture-*.png")) if (DATA / "captures").exists() else set()
     controller._on_screenshot(pixmap, "edit")
@@ -178,19 +215,73 @@ def main() -> int:
     else:
         check("编辑器打开（保存测试）", False)
 
-    # ------------------------------------------------ 标注编辑器开着时忽略新截图
+    # ------------------------------------------------ 钉在桌面：沿用原截图的屏幕位置和大小
+    avail = QGuiApplication.primaryScreen().availableGeometry()
+    origin_region = QRect(
+        avail.left() + 24, avail.top() + 24,
+        min(260, max(60, avail.width() - 48)), min(160, max(60, avail.height() - 48)),
+    )
+    controller._on_screenshot(pixmap, "edit", capture_region=origin_region)
+    app.processEvents()
+    editor = controller._editor
+    if editor is not None:
+        editor._finish("pin")
+        app.processEvents()
+        pinned = controller.pin_manager.pins()[0] if controller.pin_manager.pins() else None
+        check("编辑器「钉在桌面」窗口几何 = 原截图屏幕位置与大小",
+              pinned is not None and pinned.geometry() == origin_region,
+              f"{pinned.geometry() if pinned else '无'} vs {origin_region}")
+        if pinned is not None:
+            pinned.keyPressEvent(FakeKey(Qt.Key_Escape))
+            app.processEvents()
+    else:
+        check("编辑器「钉在桌面」窗口几何 = 原截图屏幕位置与大小", False, "编辑器未打开")
+    check("原位置钉桌面测试清理完成", controller.pin_manager.count == 0)
+
+    # 编辑器里的「录制 GIF」沿用原区域交给录制器
+    gif_calls: list[QRect] = []
+    original_start_gif = controller.start_gif_recording
+    controller.start_gif_recording = lambda region: gif_calls.append(QRect(region))
+    controller.open_screenshot_editor(pixmap, origin_region)
+    app.processEvents()
+    editor = controller._editor
+    try:
+        if editor is not None:
+            editor._finish("gif")
+        app.processEvents()
+        check("点录制 GIF 后编辑窗先关闭", controller._editor is None)
+        deadline = time.monotonic() + 0.6
+        while not gif_calls and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+    finally:
+        controller.start_gif_recording = original_start_gif
+    check("编辑器「录制 GIF」把原截图区域交给录制器",
+          len(gif_calls) == 1 and gif_calls[0] == origin_region
+          and controller._editor is None, str(gif_calls))
+
+    # ------------------------------------------------ 编辑器开着时再按 F1：关旧编辑并重新截图
     controller._on_screenshot(pixmap, "edit")
     app.processEvents()
     editor = controller._editor
     check("再次打开编辑器（截图守卫测试）", editor is not None and editor.isVisible())
+    old_editor_cancelled: list[int] = []
+    if editor is not None:
+        editor.cancelled.connect(lambda: old_editor_cancelled.append(1))
+    opened_begin: list[int] = []
+    original_begin_overlay = controller._begin_overlay
+    controller._begin_overlay = lambda: opened_begin.append(1)
     controller.start_screenshot()
     app.processEvents()
-    check("标注编辑器开着时 F1 不会叠出新的截图浮层",
-          not controller.overlay.isVisible() and controller._editor is editor)
-    if controller._editor is not None:
-        controller._editor._cancel()
+    deadline = time.monotonic() + 0.5
+    while not opened_begin and time.monotonic() < deadline:
         app.processEvents()
-    check("取消后编辑器引用释放", controller._editor is None)
+        time.sleep(0.01)
+    controller._begin_overlay = original_begin_overlay
+    check("编辑窗口开着时再按 F1：关闭旧编辑并进入新的截图流程",
+          controller._editor is None and opened_begin == [1]
+          and old_editor_cancelled == [1],
+          f"editor={controller._editor} opened={opened_begin}")
 
     # ------------------------------------------------ GIF：浮层信号 → 应用 → 录制器 → 文件
     gif_counter = {"n": 0}

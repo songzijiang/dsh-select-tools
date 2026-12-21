@@ -102,8 +102,8 @@ def main() -> int:
     picker2.pick()
     check("min_interval=0 时每次重新查询", calls == [9876, 55, 55])
 
-    def new_overlay(picker_, selection=QRect()):
-        overlay = ScreenshotOverlay(window_picker=picker_)
+    def new_overlay(picker_, selection=QRect(), auto_edit=False):
+        overlay = ScreenshotOverlay(window_picker=picker_, auto_edit=auto_edit)
         width, height = 400, 200
         background = QPixmap(width, height)
         background.fill(QColor("#20303f"))
@@ -276,6 +276,56 @@ def main() -> int:
     check("窗口拾取异常时安静降级为自由框选",
           not overlay._hover_window_rect.isValid() and overlay.cursor().shape() == Qt.CrossCursor)
     overlay.hide()
+    overlay.deleteLater()
+
+    # ------------------------------------------------ 0.9.0 默认流程：选完直接进入截图工具栏
+    fake = FakePicker()
+    overlay, captured = new_overlay(fake, auto_edit=True)
+    fake.result = (606, QRect(candidate))
+    overlay.mouseMoveEvent(FakeMouse(QPointF(100, 80)))
+    overlay.mousePressEvent(FakeMouse(QPointF(100, 80)))
+    overlay.mouseReleaseEvent(FakeMouse(QPointF(100, 80)))
+    app.processEvents()
+    check("默认流程：单击悬停窗口直接发出 edit（进入独立截图工具栏）",
+          len(captured) == 1 and captured[0][1] == "edit"
+          and captured[0][0].width() == candidate.width()
+          and captured[0][0].height() == candidate.height()
+          and not overlay.isVisible() and overlay.last_region == candidate
+          and overlay._background is None,
+          str([(p.width(), p.height(), a) for p, a in captured]) + f" last={overlay.last_region}")
+    overlay.deleteLater()
+
+    fake = FakePicker()
+    overlay, captured = new_overlay(fake, auto_edit=True)
+    fake.result = (607, QRect(candidate))
+    overlay.mouseMoveEvent(FakeMouse(QPointF(100, 80)))
+    overlay.mousePressEvent(FakeMouse(QPointF(100, 80)))
+    overlay.mouseMoveEvent(FakeMouse(QPointF(300, 180)))
+    overlay.mouseReleaseEvent(FakeMouse(QPointF(300, 180)))
+    app.processEvents()
+    expected_drag = QRect(QPoint(100, 80), QPoint(300, 180)).normalized()
+    check("默认流程：拖动超过阈值仍是自由框选并直接进入 edit",
+          len(captured) == 1 and captured[0][1] == "edit"
+          and captured[0][0].width() == expected_drag.width()
+          and captured[0][0].height() == expected_drag.height()
+          and not overlay.isVisible() and overlay.last_region == expected_drag,
+          str([(p.width(), p.height(), a) for p, a in captured]) + f" last={overlay.last_region}")
+    overlay.deleteLater()
+
+    fake = FakePicker()
+    overlay, captured = new_overlay(fake, auto_edit=True)
+    overlay.mousePressEvent(FakeMouse(QPointF(100, 80)))
+    overlay.mouseReleaseEvent(FakeMouse(QPointF(100, 80)))
+    app.processEvents()
+    check("默认流程：没有窗口也没有拖动时保持浮层",
+          not captured and overlay.isVisible() and not overlay._selection.isValid())
+    overlay.keyPressEvent(FakeKey(Qt.Key_A, Qt.ControlModifier))
+    app.processEvents()
+    check("默认流程：Ctrl+A 全屏直接发出 edit",
+          len(captured) == 1 and captured[0][1] == "edit"
+          and captured[0][0].width() == 400 and captured[0][0].height() == 200
+          and overlay.last_region == QRect(0, 0, 400, 200),
+          str([(p.width(), p.height(), a) for p, a in captured]))
     overlay.deleteLater()
 
     app.processEvents()

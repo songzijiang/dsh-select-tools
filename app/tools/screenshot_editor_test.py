@@ -297,7 +297,7 @@ def main() -> int:
     check("_finish 不会误发 cancelled", not cancelled)
 
     # 各导出动作 + Esc 取消 + 关闭窗口
-    for action in ("pin", "save", "translate", "text"):
+    for action in ("pin", "save", "translate", "text", "record", "chat", "gif"):
         editor2 = ScreenshotEditor(pixmap)
         seen: list[str] = []
         editor2.finished.connect(lambda pix, act, bucket=seen: bucket.append(act))
@@ -344,6 +344,73 @@ def main() -> int:
           and any(op.get("text") == "切换工具保留" for op in editor7.doc.ops))
     editor7._cancel()
     editor7.deleteLater()
+
+    # 截图工具栏上的「双击画面复制」：前一次单击不能留下零形状 / 孤立的笔点
+    editor8 = ScreenshotEditor(pixmap)
+    editor8.show()
+    app.processEvents()
+    seen8: list[str] = []
+    editor8.finished.connect(lambda pix, act: seen8.append(act))
+    canvas8 = editor8.canvas
+    point8 = QPointF(30 * canvas8.scale, 30 * canvas8.scale)
+    editor8._select_tool("rect")
+    canvas8.mousePressEvent(FakeMouse(point8))
+    canvas8.mouseReleaseEvent(FakeMouse(point8))
+    check("画布上单击（未拖动）不留下矩形操作", not editor8.doc.ops)
+    canvas8.mouseDoubleClickEvent(FakeMouse(point8))
+    check("双击第二下按下阶段只挂起、不提前关窗",
+          not seen8 and editor8.isVisible())
+    canvas8.mouseReleaseEvent(FakeMouse(point8))
+    app.processEvents()
+    check("在截图画面上双击：复制并关闭编辑器",
+          seen8 == ["copy"] and not editor8.isVisible(), str(seen8))
+    editor8.deleteLater()
+
+    editor9 = ScreenshotEditor(pixmap)
+    editor9.show()
+    app.processEvents()
+    seen9: list[str] = []
+    editor9.finished.connect(lambda pix, act: seen9.append(act))
+    canvas9 = editor9.canvas
+    canvas9.setFocus()
+    editor9._select_tool("pen")
+    point9 = QPointF(40 * canvas9.scale, 40 * canvas9.scale)
+    canvas9.mousePressEvent(FakeMouse(point9))
+    canvas9.mouseReleaseEvent(FakeMouse(point9))
+    check("画笔单击不会留下孤立笔点（避免双击复制时污染画面）", not editor9.doc.ops)
+    canvas9.mouseDoubleClickEvent(FakeMouse(point9))
+    canvas9.mouseReleaseEvent(FakeMouse(point9))
+    app.processEvents()
+    check("画笔工具下双击同样复制并关闭", seen9 == ["copy"] and not editor9.isVisible())
+    editor9.deleteLater()
+
+    editor10 = ScreenshotEditor(pixmap)
+    seen10: list[str] = []
+    editor10.finished.connect(lambda pix, act: seen10.append(act))
+    editor10._select_tool("step")
+    canvas10 = editor10.canvas
+    canvas10.mousePressEvent(FakeMouse(QPointF(50 * canvas10.scale, 50 * canvas10.scale)))
+    canvas10.mouseReleaseEvent(FakeMouse(QPointF(50 * canvas10.scale, 50 * canvas10.scale)))
+    canvas10.mouseDoubleClickEvent(FakeMouse(QPointF(60 * canvas10.scale, 60 * canvas10.scale)))
+    app.processEvents()
+    check("序号工具双击不触发复制（仍用于连续标号）", not seen10)
+    editor10._cancel()
+    editor10.deleteLater()
+
+    editor11 = ScreenshotEditor(pixmap)
+    seen11: list[str] = []
+    editor11.finished.connect(lambda pix, act: seen11.append(act))
+    editor11.show()
+    app.processEvents()
+    canvas11 = editor11.canvas
+    point11 = QPointF(35 * canvas11.scale, 35 * canvas11.scale)
+    canvas11.mouseDoubleClickEvent(FakeMouse(point11))
+    canvas11.mouseReleaseEvent(FakeMouse(QPointF(point11.x() + 20, point11.y() + 20)))
+    app.processEvents()
+    check("双击后第二下拖开超过阈值：不复制、编辑窗口保留",
+          not seen11 and editor11.isVisible())
+    editor11._cancel()
+    editor11.deleteLater()
 
     # 无效图片
     try:

@@ -19,7 +19,8 @@ from .utils import logger
 from .window_picker import window_rect_under_cursor
 
 HINT_TEXT = "拖动框选 · Esc 取消 · 双击复制 · Ctrl+C 复制 · Ctrl+A 全屏 · C 复制光标色值"
-WINDOW_HINT_TEXT = "单击选中该窗口 · 拖动自由框选 · Esc 取消 · C 复制色值"
+EDIT_HINT_TEXT = "拖动框选 · 单击选中窗口 · Ctrl+A 全屏 · Esc 取消 · C 复制色值"
+WINDOW_HINT_TEXT = "单击选中该窗口并编辑 · 拖动自由框选 · Esc 取消 · C 复制色值"
 
 #: 截图操作条上的动作 -> 划词工具栏的动作名（取品牌色与文字色用）。
 #: 两者共用一套品牌色（styles.BRAND）与文字色（styles.action_text_color），
@@ -69,8 +70,13 @@ class ScreenshotOverlay(QWidget):
     #: 取景本身就失败了（区别于"用户按 Esc 取消"）——控制器据此提示用户
     grab_failed = Signal()
 
-    def __init__(self, parent=None, *, window_picker=None):
+    def __init__(self, parent=None, *, window_picker=None, auto_edit: bool = True):
         super().__init__(parent)
+        # 默认（0.9.0 起）：选好区域就直接交到独立截图编辑器（自带工具栏），
+        # auto_edit=False 保留旧的"选区内联操作条"路径，只用于旧回归/预览渲染。
+        self._auto_edit = bool(auto_edit)
+        #: 最近一次框选在屏幕上的全局逻辑矩形（浮层释放底图后仍可读，给贴图原位置用）。
+        self.last_region = QRect()
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.NoDropShadowWindowHint
         )
@@ -147,6 +153,7 @@ class ScreenshotOverlay(QWidget):
         self._hover_window_rect = QRect()
         self._hover_window_hwnd = 0
         self._press_window_rect = QRect()
+        self.last_region = QRect()
         self.showFullScreen()
         self.raise_()
         self.activateWindow()
@@ -407,11 +414,12 @@ class ScreenshotOverlay(QWidget):
         font = styles.font(10)
         painter.setFont(font)
         metrics = painter.fontMetrics()
-        hint_text = (
-            WINDOW_HINT_TEXT
-            if (not selection.isValid() and self._hover_window_rect.isValid())
-            else HINT_TEXT
-        )
+        if not selection.isValid() and self._hover_window_rect.isValid():
+            hint_text = WINDOW_HINT_TEXT
+        elif self._auto_edit:
+            hint_text = EDIT_HINT_TEXT
+        else:
+            hint_text = HINT_TEXT
         width = metrics.horizontalAdvance(hint_text) + 28
         height = metrics.height() + 16
         box = QRect((self.width() - width) // 2, self.height() - height - 26, width, height)
@@ -639,6 +647,26 @@ class ScreenshotOverlay(QWidget):
         if not was_dragging:
             # 没拖开：双击的第二下抬手 → 复制；普通单击则按点是否在原选区内
             # 决定保留还是放弃选区。画面全程保持原选区，不会闪 1×1。
+            if self._auto_edit:
+                press_window = self._press_window_rect
+                self._press_window_rect = QRect()
+                self._press_in_selection = False
+                self._hover_button = -1
+                if press_window.isValid():
+                    selection = QRect(press_window).intersected(self.rect())
+                    if selection.width() >= 3 and selection.height() >= 3:
+                        self._selection = selection
+                        self._hover_window_rect = QRect()
+                        self._hover_window_hwnd = 0
+                        self._finish("edit")
+                        return
+                self._selection = QRect()
+                self._buttons = []
+                self._card_rect = QRect()
+                self._refresh_hover_window()
+                self._sync_idle_cursor()
+                self.update()
+                return
             if pending_copy and self._selection.isValid():
                 self._press_in_selection = False
                 self._hover_button = -1
@@ -676,7 +704,11 @@ class ScreenshotOverlay(QWidget):
         self._press_window_rect = QRect()
         self._hover_window_rect = QRect()
         self._hover_window_hwnd = 0
-        if not self._selection.isValid():
+        if self._selection.isValid():
+            if self._auto_edit:
+                self._finish("edit")
+                return
+        else:
             self._refresh_hover_window()
         self._sync_idle_cursor()
         self.update()
@@ -733,6 +765,9 @@ class ScreenshotOverlay(QWidget):
             self._hover_window_rect = QRect()
             self._hover_window_hwnd = 0
             self._press_window_rect = QRect()
+            if self._auto_edit:
+                self._finish("edit")
+                return
             self.setCursor(Qt.CrossCursor)
             self.update()
         elif key == Qt.Key_C and not event.modifiers():
@@ -761,6 +796,7 @@ class ScreenshotOverlay(QWidget):
                 self._cancel()
                 return
             region = QRect(self._selection).translated(self.geometry().topLeft())
+            self.last_region = QRect(region)
             self.hide()
             self._release_background()
             logger.info("开始录制 GIF 区域 %sx%s", region.width(), region.height())
@@ -773,6 +809,7 @@ class ScreenshotOverlay(QWidget):
             self.cancelled.emit()
             return
         logger.info("截图完成 %sx%s -> %s", pixmap.width(), pixmap.height(), action)
+        self.last_region = QRect(self._selection).translated(self.geometry().topLeft())
         self._release_background()
         self.captured.emit(pixmap, action)
 
