@@ -17,6 +17,7 @@ from PySide6.QtCore import (
     QBuffer,
     QByteArray,
     QIODevice,
+    QMimeData,
     QObject,
     QRect,
     QSize,
@@ -32,6 +33,7 @@ from PySide6.QtGui import (
     QGuiApplication,
     QImage,
     QMovie,
+    QPainter,
     QPixmap,
 )
 from PySide6.QtWidgets import (
@@ -113,6 +115,24 @@ def encode_gif_frames(frames: list[QImage], durations_ms: list[float],
             pass
         raise
     return target
+
+
+def copy_gif_to_clipboard(path: str | Path) -> bool:
+    """把 GIF 文件以 Windows 文件列表（CF_HDROP）复制进剪贴板，可直接粘贴到聊天/文件夹。"""
+    try:
+        app = QApplication.instance()
+        if app is None:
+            return False
+        target = Path(path)
+        if not target.is_file():
+            return False
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(target.resolve()))])
+        app.clipboard().setMimeData(mime)
+        return bool(app.clipboard().mimeData().hasUrls())
+    except Exception:
+        logger.warning("复制 GIF 到剪贴板失败", exc_info=True)
+        return False
 
 
 # --------------------------------------------------------------------- 控件
@@ -217,6 +237,41 @@ class GifRecordBar(QWidget):
         super().closeEvent(event)
 
 
+class GifRegionBorder(QWidget):
+    """录制期间的选区外框：置顶、点击穿透、不进入 GIF 像素。"""
+
+    def __init__(self, region: QRect):
+        super().__init__(None)
+        self.setObjectName("GifRegionBorder")
+        self.setWindowFlags(
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+            | Qt.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        margin = 2
+        self._region = QRect(region)
+        self.setGeometry(self._region.adjusted(-margin, -margin, margin, margin))
+        self._thickness = margin
+        self.setToolTip("录制区域")
+
+    def paintEvent(self, event):  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#ff453a"))
+        t = self._thickness
+        w, h = self.width(), self.height()
+        # 整条框都画在选区外侧的 margin 里：绝不改底图、也不会被 screen.grabWindow 裁进 GIF。
+        painter.drawRect(0, 0, w, t)
+        painter.drawRect(0, h - t, w, t)
+        painter.drawRect(0, 0, t, h)
+        painter.drawRect(w - t, 0, t, h)
+        painter.end()
+
+
 class GifResultWindow(QWidget):
     """GIF 保存成功后的预览小窗：QMovie 循环播放 + 打开文件夹 / 复制路径。"""
 
@@ -318,6 +373,12 @@ class GifResultWindow(QWidget):
     def _copy_path(self) -> None:
         QApplication.clipboard().setText(str(self.path))
 
+    def keyPressEvent(self, event):  # noqa: N802
+        if event.key() == Qt.Key_Escape:
+            self.close()
+            return
+        super().keyPressEvent(event)
+
     def closeEvent(self, event):  # noqa: N802
         try:
             self.movie.stop()
@@ -349,6 +410,7 @@ class GifRecorder(QObject):
         self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.timeout.connect(self._tick)
         self._bar: GifRecordBar | None = None
+        self._border: GifRegionBorder | None = None
         self._result_window: GifResultWindow | None = None
         self._frames: list[QImage] = []
         self._elapsed_marks: list[float] = []
@@ -444,6 +506,10 @@ class GifRecorder(QObject):
         self._timer.setInterval(max(20, int(round(1000.0 / self._fps))))
         self._timer.start()
 
+        # 录制中给原选区画一圈红框（鼠标穿透），提醒用户正在录哪一块。
+        self._border = GifRegionBorder(global_rect)
+        self._border.show()
+        self._border.raise_()
         self._bar = GifRecordBar(self)
         # 先把窗口定到最终位置再 show，避免首帧先闪在 (0,0) 再跳过去；
         # show 之后按真实窗口尺寸再定位一次并确保置顶。
@@ -592,6 +658,7 @@ class GifRecorder(QObject):
         self._state = "encoding"
         self.state_changed.emit("encoding")
         self._close_bar()
+        self._close_border()
         frames = list(self._frames)
         marks = list(self._elapsed_marks)
         self._frames = []
@@ -685,6 +752,7 @@ class GifRecorder(QObject):
         if self._timer is not None:
             self._timer.stop()
         self._close_bar()
+        self._close_border()
         self._frames = []
         self._elapsed_marks = []
         self._frame_size = None
@@ -698,6 +766,7 @@ class GifRecorder(QObject):
         if self._timer is not None:
             self._timer.stop()
         self._close_bar()
+        self._close_border()
         self._frames = []
         self._elapsed_marks = []
         self._frame_size = None
@@ -713,6 +782,16 @@ class GifRecorder(QObject):
         if bar is not None:
             try:
                 bar.dismiss()
+            except RuntimeError:
+                pass
+
+    def _close_border(self) -> None:
+        border = self._border
+        self._border = None
+        if border is not None:
+            try:
+                border.close()
+                border.deleteLater()
             except RuntimeError:
                 pass
 

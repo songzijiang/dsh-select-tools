@@ -29,7 +29,7 @@ from .components import FloatingWindow, GradientButton
 from .data import HistoryStore
 from .hub_view import HubWindow
 from .desk_widget import DeskWidget
-from .gif_recorder import GifRecorder
+from .gif_recorder import GifRecorder, copy_gif_to_clipboard
 from .input_hooks import IS_WINDOWS, InputHooks, foreground_window, point_on_own_window, user32
 from .input_state import send_ctrl_v
 from .notes import NotesArchive
@@ -513,6 +513,7 @@ class SelectionToolsApp(QObject):
         self.hooks.mouse_gesture.connect(self._on_mouse_gesture)
         self.hooks.mouse_event.connect(self._on_mouse_event)
         self.hooks.hotkey.connect(self._on_hotkey)
+        self.hooks.escape_pressed.connect(self._on_escape_hotkey)
         # "复制弹窗"：用户自己按了 Ctrl+C / Ctrl+X 时，按设置决定要不要弹工具栏
         self.hooks.clipboard_copied.connect(self._on_user_copy)
 
@@ -1527,11 +1528,9 @@ class SelectionToolsApp(QObject):
     # ------------------------------------------------------------------ 截图
     def start_screenshot(self) -> None:
         if self.overlay.isVisible():
-            if not self.overlay.is_editing:
-                return
-            # 0.9.1：内联标注不弹窗，编辑态按 F1 仍要有反应 —— 取消这次标注（未保存的
-            # 作废），等旧浮层从 DWM 合成里消失后再重新抓屏，避免把旧遮罩录进新底图。
-            logger.info("重新截图：取消当前内联标注")
+            # F1 永远有反应：不论在选区阶段还是内联标注阶段，按 F1 都取消当前这次、
+            # 等旧浮层从 DWM 合成里消失后再重新抓屏（不把旧遮罩录进新底图）。
+            logger.info("重新截图：取消当前截图状态")
             self.overlay.cancel()
             self.toolbar.hide_toolbar()
             self.panel.hide()
@@ -1579,8 +1578,12 @@ class SelectionToolsApp(QObject):
         self.notes_window.hide()
         if not self.overlay.begin():
             self.toast.pop("无法开始截图", duration=1500)
+        else:
+            # 全局 Esc 兜底：Overlay 抢不到焦点时（前台锁等）也能退出截图。
+            self.hooks.set_escape_wanted(True)
 
     def _on_overlay_cancelled(self) -> None:
+        self.hooks.set_escape_wanted(False)
         logger.info("截图已取消")
 
     def _on_grab_failed(self) -> None:
@@ -1594,6 +1597,7 @@ class SelectionToolsApp(QObject):
 
     def _on_overlay_captured(self, pixmap, action: str) -> None:
         """截图浮层交来的图：记下它在屏幕上的原始范围，再走统一动作分发。"""
+        self.hooks.set_escape_wanted(False)
         region = QRect(getattr(self.overlay, "last_region", QRect()))
         self._on_screenshot(pixmap, action, capture_region=region if region.isValid() else None)
 
@@ -1767,11 +1771,45 @@ class SelectionToolsApp(QObject):
             name = Path(path).name
         except Exception:
             name = str(path)
-        self.toast.pop(f"GIF 已保存：{name}", duration=2600)
+        copied = False
+        try:
+            copied = copy_gif_to_clipboard(path)
+            if copied:
+                # 自己写剪贴板：别让 400ms 的图片轮询误当成外部新截图弹工具条。
+                self._clip_ignore_until = time.time() + 1.5
+                self._clip_seq = clipboard_sequence()
+                logger.info("GIF 已复制到剪贴板：%s", name)
+        except Exception:
+            logger.warning("自动复制 GIF 失败", exc_info=True)
+        self.toast.pop(
+            f"GIF 已保存并复制：{name}" if copied else f"GIF 已保存：{name}",
+            duration=2600,
+        )
 
     def _on_gif_state_changed(self, state: str) -> None:
+        if state in ("recording", "paused"):
+            self.hooks.set_escape_wanted(True)
+        elif state in ("idle", "encoding"):
+            # 下次 _begin_overlay 成功会再打开；这里先以浮层可见为准。
+            self.hooks.set_escape_wanted(self.overlay.isVisible())
         if state == "encoding":
             self.toast.pop("正在生成 GIF…", duration=1800)
+
+    def _on_escape_hotkey(self) -> None:
+        """全局 Esc 兜底（键盘钩子线程 → 主线程）：截图/录制不依赖浮层抢到焦点。"""
+        if self.overlay.isVisible():
+            canvas = getattr(self.overlay, "_canvas", None)
+            if canvas is not None and getattr(canvas, "_text_edit", None) is not None:
+                # 正在改字时 Esc 先只退出文字输入（保持原有语义），浮层与其它标注不动。
+                logger.info("Esc 取消文字输入")
+                canvas._cancel_text()
+                return
+            logger.info("Esc 取消截图")
+            self.overlay.cancel()
+            return
+        if self.gif_recorder.state in ("recording", "paused"):
+            logger.info("Esc 取消 GIF 录制")
+            self.gif_recorder.cancel()
 
     @staticmethod
     def _to_png(pixmap) -> bytes:

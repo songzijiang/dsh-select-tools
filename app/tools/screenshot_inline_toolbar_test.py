@@ -93,15 +93,17 @@ def main() -> int:
     size = bar.fit_width(1400)
     app.processEvents()
     check("宽屏：工具栏恰好三行", len(bar._rows) == 3, str([len(r) for r in bar._rows]))
-    check("宽屏：第一行只放四个划词动作",
-          all(bar.row_index_of_button(bar.action_buttons[a]) == 0 for a, *_ in TEXT_ACTIONS),
-          str([bar.row_index_of_button(bar.action_buttons[a]) for a, *_ in TEXT_ACTIONS]))
+    row0_widgets = [*(bar.action_buttons[a] for a, *_ in TEXT_ACTIONS),
+                    bar.undo_button, bar.redo_button, bar.action_buttons["save"]]
+    check("宽屏：第一行放四个划词动作 + 撤销 / 重做 + 保存",
+          all(bar.row_index_of_button(widget) == 0 for widget in row0_widgets),
+          str([bar.row_index_of_button(widget) for widget in row0_widgets]))
     check("宽屏：第二行只放八个标注工具",
           all(bar.row_index_of_button(button) == 1 for button in bar.tool_buttons.values()),
           str([bar.row_index_of_button(button) for button in bar.tool_buttons.values()]))
-    row2_widgets = [*bar.swatches.values(), bar.width_spin, bar.undo_button, bar.redo_button,
-                    *(bar.action_buttons[a] for a, *_ in OUTPUT_ACTIONS)]
-    check("宽屏：第三行放色板 / 线宽 / 撤销重做 / 输出动作",
+    row2_widgets = [*bar.swatches.values(), bar.width_spin,
+                    bar.action_buttons["pin"], bar.action_buttons["gif"]]
+    check("宽屏：第三行放色板 / 字号 + 钉在桌面 / 录制 GIF",
           all(bar.row_index_of_button(widget) == 2 for widget in row2_widgets),
           str([bar.row_index_of_button(widget) for widget in row2_widgets]))
     labels = [label.text() for label in bar.findChildren(QLabel)]
@@ -111,9 +113,12 @@ def main() -> int:
           [b.text() for b in (bar.action_buttons[a] for a, *_ in TEXT_ACTIONS)]
           == ["截图翻译", "仅取文字", "记录", "发给 DSH"],
           str([b.text() for a, *_ in TEXT_ACTIONS for b in [bar.action_buttons[a]]]))
-    check("工具栏文案：截图操作含钉在桌面 / 录制 GIF / 保存 / 复制 / 关闭",
+    check("工具栏输出动作只剩钉在桌面 / 录制 GIF / 保存",
           [bar.action_buttons[a].text() for a, *_ in OUTPUT_ACTIONS]
-          == ["钉在桌面", "录制 GIF", "保存", "复制", "关闭"])
+          == ["钉在桌面", "录制 GIF", "保存"])
+    check("「复制」「关闭」按钮已移除（快捷键仍可复制 / 取消）",
+          "copy" not in bar.action_buttons and "cancel" not in bar.action_buttons
+          and all(b.text() not in ("复制", "关闭") for b in bar.action_buttons.values()))
     check("工具栏：8 个标注工具按钮（矩形…序号）",
           list(bar.tool_buttons) == [k for k, _l, _t in TOOLS]
           and all(bar.tool_buttons[k].text() == TOOL_LABELS[k] for k in bar.tool_buttons))
@@ -136,6 +141,9 @@ def main() -> int:
           < bar.swatches[SWATCHES[0]].mapTo(bar, bar.swatches[SWATCHES[0]].rect().center()).y())
     check("宽屏紧凑：三行高度约 118px", 106 <= size.height() <= 134, str(size))
     check("宽屏：工具栏宽度明显收窄（≤ 900px）", size.width() <= 900, str(size))
+    row_widths = [bar._measure_row(row) for row in bar._rows]
+    check("宽屏：三行宽度接近（最大最小差 ≤ 45px）",
+          max(row_widths) - min(row_widths) <= 45, str(row_widths))
 
     def all_inside(parent, widgets) -> bool:
         for widget in widgets:
@@ -185,8 +193,8 @@ def main() -> int:
     app.processEvents()
     msize = medium.fit_width(520)
     app.processEvents()
-    check("中等窄屏（520）：允许再折行但不丢按钮且不超宽",
-          len(medium._rows) >= 4 and msize.width() <= 520
+    check("中等窄屏（520）：三行仍容纳全部控件且不超宽",
+          len(medium._rows) >= 3 and msize.width() <= 520
           and len(medium.action_buttons) == len(TEXT_ACTIONS) + len(OUTPUT_ACTIONS)
           and all_inside(medium, [*medium.action_buttons.values(), *medium.tool_buttons.values(),
                                   *medium.swatches.values(), medium.width_spin,
@@ -446,16 +454,16 @@ def main() -> int:
     check("文字输入按 Esc：只取消这次文字，浮层与已有标注都在",
           overlay.is_editing and overlay.isVisible() and canvas._text_edit is None
           and not any(op.get("text") == "不要留下" for op in doc.ops))
-    # 未提交文字 + 直接点「复制」：先提交再导出
+    # 未提交文字 + 直接 Ctrl+C / Enter：先提交再导出（工具栏的「复制」按钮已移除）
     canvas.mousePressEvent(FakeMouse(canvas_point(canvas, 60, 120)))
     app.processEvents()
     edit3 = canvas._text_edit
     if edit3 is not None:
         edit3.setText("随动作导出")
     base_w, base_h = doc.base.width(), doc.base.height()
-    toolbar.action_buttons["copy"].click()
+    overlay._finish("copy")
     app.processEvents()
-    check("未回车直接点「复制」：文字被提交进导出文档",
+    check("未回车直接 Ctrl+C / Enter：文字被提交进导出文档",
           any(op.get("text") == "随动作导出" for op in doc.ops))
     check("复制导出带标注图片并关闭浮层、释放全部编辑对象",
           len(captured) == 1 and captured[0][1] == "copy"
@@ -930,7 +938,7 @@ def main() -> int:
           and overlay._doc is not None and not overlay._doc.ops)
     overlay._doc.add({"type": "pen", "points": [[10, 10], [60, 60]],
                       "color": "#ffffff", "width": 4})
-    overlay._toolbar.action_buttons["copy"].click()
+    overlay._finish("copy")
     app.processEvents()
     check("连续两轮：第二轮带标注导出成功并再次清理全部对象",
           len(captured) == 2 and captured[1][1] == "copy"

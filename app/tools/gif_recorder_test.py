@@ -34,13 +34,15 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def main() -> int:
-    from PySide6.QtCore import QRect
+    from PySide6.QtCore import QRect, Qt
     from PySide6.QtGui import QColor, QImage, QPainter
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication(sys.argv)
     from src import gif_recorder as gif_module
-    from src.gif_recorder import GifRecorder, GifResultWindow, encode_gif_frames
+    from src.gif_recorder import (
+        GifRecorder, GifResultWindow, copy_gif_to_clipboard, encode_gif_frames,
+    )
 
     def pump(seconds: float) -> None:
         deadline = time.monotonic() + seconds
@@ -134,6 +136,12 @@ def main() -> int:
     app.processEvents()
     check("录制成功开始", started and rec.state == "recording", rec.state)
     check("录制控制条已创建并显示", rec._bar is not None and rec._bar.isVisible())
+    border = rec._border
+    check("录制选区外框可见：选区外扩 2px、点击穿透",
+          border is not None and border.isVisible()
+          and border.geometry() == QRect(100, 100, 96, 64).adjusted(-2, -2, 2, 2)
+          and bool(border.windowFlags() & Qt.WindowTransparentForInput),
+          f"geo={border.geometry() if border is not None else None}")
     bar_geometry = rec._bar.geometry() if rec._bar is not None else None
     pump(0.45)
     frames_before_pause = rec.frame_count
@@ -177,7 +185,8 @@ def main() -> int:
     pump(0.12)
     frame_total_before_finish = rec.frame_count
     rec.finish()
-    check("finish 后关闭控制条并进入编码", rec._bar is None and rec.state in ("encoding", "idle"), rec.state)
+    check("finish 后关闭控制条与选区外框并进入编码",
+          rec._bar is None and rec._border is None and rec.state in ("encoding", "idle"), rec.state)
     got = wait_for(lambda: bool(finished) or bool(failed), 20.0)
     check("后台编码完成后发出 finished", got and len(finished) == 1 and not failed,
           f"finished={finished} failed={failed}")
@@ -188,6 +197,11 @@ def main() -> int:
               str(gif_path))
         ok, detail = encode_ok(gif_path, None, (96, 64))
         check("录制出的 GIF 可被 Pillow 读回为循环动图", ok, detail)
+        clip_ok = copy_gif_to_clipboard(gif_path)
+        urls = QApplication.clipboard().mimeData().urls() if clip_ok else []
+        check("复制 GIF 到剪贴板：文件 URL 指向刚录好的 .gif",
+              clip_ok and bool(urls) and Path(urls[0].toLocalFile()).resolve() == gif_path.resolve(),
+              str([u.toLocalFile() for u in urls]))
         with Image.open(gif_path) as im:
             check("录到的帧数与录制过程相符（>=4）", im.n_frames >= 4, f"n_frames={im.n_frames}")
             check("GIF 总时长覆盖录制时间（>0.5s）",
@@ -207,8 +221,9 @@ def main() -> int:
     pump(0.2)
     rec2.cancel()
     app.processEvents()
-    check("取消录制：清空帧、关闭控制条、回到 idle",
-          rec2.state == "idle" and rec2.frame_count == 0 and getattr(rec2, "_bar", None) is None)
+    check("取消录制：清空帧、关闭控制条与选区外框、回到 idle",
+          rec2.state == "idle" and rec2.frame_count == 0 and getattr(rec2, "_bar", None) is None
+          and rec2._border is None)
     pump(0.2)
     check("取消后不产生 GIF 文件", set(captures.glob("*.gif")) == before_files and not finished2)
 
@@ -236,7 +251,7 @@ def main() -> int:
     got4 = wait_for(lambda: bool(failed4), 5.0)
     check("连续抓帧失败会自动中止并报错",
           got4 and rec4.state == "idle" and "抓帧失败" in failed4[0], str(failed4))
-    check("失败中止后控制条已清理", rec4._bar is None)
+    check("失败中止后控制条与选区外框已清理", rec4._bar is None and rec4._border is None)
 
     # ---------------------------------------------------------- 最长时长自动结束
     rec5 = GifRecorder(cfg={"gif_fps": 10, "gif_max_seconds": 1}, data_dir=DATA,

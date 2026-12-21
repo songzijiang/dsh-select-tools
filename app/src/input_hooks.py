@@ -280,6 +280,8 @@ class InputHooks(QObject):
     # 其它事件：mouse_press / mouse_release / right_click / wheel
     mouse_event = Signal(str, int, int)
     hotkey = Signal(str)
+    #: 截图浮层 / GIF 录制期间的 Esc（即使浮层没抢到键盘焦点也能取消）。
+    escape_pressed = Signal()
     #: 用户自己按了复制/剪切（Ctrl+C / Ctrl+X / Ctrl+Insert，真实按键）。
     #: "复制弹窗"功能靠它触发；我们合成的按键带 LLKHF_INJECTED，不会被误报。
     clipboard_copied = Signal()
@@ -312,11 +314,16 @@ class InputHooks(QObject):
         self._press_own = False
 
         self._hotkeys: list[tuple[str, dict]] = []
+        self._escape_wanted = False
         #: 已被本程序吞掉的按键（keydown 返回 1 拦截，keyup 也要跟着吞一次，
         #: 免得前台应用只认 keyup 时仍然触发，例如 F1 帮助）。
         self._consumed_vks: set[int] = set()
 
     # ------------------------------------------------------------------ 配置
+    def set_escape_wanted(self, wanted: bool) -> None:
+        """记录当前是否处于截图/录制态：仅此时吞掉 Esc 并通知主线程取消。"""
+        self._escape_wanted = bool(wanted)
+
     def set_hotkeys(self, pairs: list[tuple[str, str]]) -> list[str]:
         """pairs: [(名称, "ctrl+alt+z"), ...]
 
@@ -522,6 +529,12 @@ class InputHooks(QObject):
         if injected:
             return False
         if message in (WM_KEYDOWN, WM_SYSKEYDOWN):
+            if vk == VK_ESCAPE and self._escape_wanted:
+                first = vk not in self._consumed_vks
+                self._consumed_vks.add(vk)
+                if first:
+                    self.escape_pressed.emit()
+                return True
             repeated = vk in self._consumed_vks
             matched = self._handle_key(vk)
             if matched or repeated:

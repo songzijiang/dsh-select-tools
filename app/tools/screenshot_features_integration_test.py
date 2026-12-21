@@ -174,6 +174,15 @@ def main() -> int:
     check("自动复制后即使忽略窗口过期、浮层关闭，轮询也不会把自家原图当外部新图弹旧划词工具栏",
           not controller.toolbar.isVisible())
 
+    # 全局 Esc 兜底：浮层没抢到键盘焦点（或焦点在别的窗口）也能取消
+    overlay, entered = begin_inline(inline_region)
+    controller.hooks.set_escape_wanted(True)
+    controller.hooks.escape_pressed.emit()
+    app.processEvents()
+    check("全局 Esc 信号：取消当前截图并清掉兜底开关",
+          entered and not overlay.isVisible() and not controller.overlay.is_editing
+          and not controller.hooks._escape_wanted)
+
     # ------------------------------------------------ 标注 → 钉桌面（标注后的图，原位）
     overlay, entered = begin_inline(inline_region)
     check("准备内联标注（钉桌面测试）", entered and overlay._doc is not None)
@@ -443,6 +452,10 @@ def main() -> int:
     app.processEvents()
     check("GIF 录制控制条被认作自己的浮窗",
           recorder._bar is not None and controller._widget_is_own_float(recorder._bar) is True)
+    check("GIF 录制时选区范围红框可见（在选区外侧 2px，鼠标穿透）",
+          recorder._border is not None and recorder._border.isVisible()
+          and recorder._border.geometry() == QRect(120, 100, 96, 64).adjusted(-2, -2, 2, 2)
+          and controller.hooks._escape_wanted is True)
     check("浮层 gif_requested 信号接到录制器", recorder.state == "recording" and recorder.frame_count >= 1,
           f"state={recorder.state} frames={recorder.frame_count}")
     # 录制期间再按截图键应被忽略
@@ -453,7 +466,9 @@ def main() -> int:
     check("录制中持续累积帧", recorder.frame_count >= 3, f"{recorder.frame_count} 帧")
     recorder.cancel()
     app.processEvents()
-    check("取消录制后回到 idle 并清理控制条", recorder.state == "idle" and recorder._bar is None)
+    check("取消录制后回到 idle 并清理控制条与选区外框",
+          recorder.state == "idle" and recorder._bar is None and recorder._border is None
+          and controller.hooks._escape_wanted is False)
 
     recorder._frame_provider = gif_frame
     recorder._show_result = False
@@ -472,6 +487,11 @@ def main() -> int:
                   bool(getattr(im, "is_animated", False)) and im.size == (96, 64) and im.info.get("loop") == 0,
                   f"n_frames={getattr(im, 'n_frames', 1)} size={im.size} loop={im.info.get('loop')}")
     check("GIF 完成后状态回到 idle", recorder.state == "idle")
+    gif_urls = QApplication.clipboard().mimeData().urls() if gifs else []
+    check("GIF 录制完成后直接复制文件到剪贴板（FileDrop URL）",
+          bool(gif_urls) and Path(gif_urls[0].toLocalFile()).resolve() == gifs[0].resolve()
+          and controller._clip_ignore_until > time.time(),
+          str([u.toLocalFile() for u in gif_urls]))
 
     # ------------------------------------------------ 退出：贴图状态保留
     controller._on_screenshot(pixmap, "pin")

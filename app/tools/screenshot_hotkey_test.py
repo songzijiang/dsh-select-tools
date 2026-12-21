@@ -156,6 +156,24 @@ def main() -> int:
         injected = hooks._process_key_event(hooks_module.WM_KEYDOWN, 0x70, injected=True)
         check("自己注入的按键不参与全局热键、不拦截",
               injected is False and len(events) == 1)
+
+        # 截图/录制期间 Esc 兜底：只在启用了 escape_wanted 时吞掉，并且只发一次取消信号
+        esc_events: list[int] = []
+        hooks.escape_pressed.connect(lambda: esc_events.append(1))
+        hooks.set_escape_wanted(False)
+        off_dn = hooks._process_key_event(hooks_module.WM_KEYDOWN, 0x1B)
+        off_up = hooks._process_key_event(hooks_module.WM_KEYUP, 0x1B)
+        hooks.set_escape_wanted(True)
+        on_dn = hooks._process_key_event(hooks_module.WM_KEYDOWN, 0x1B)
+        on_repeat = hooks._process_key_event(hooks_module.WM_KEYDOWN, 0x1B)
+        on_up = hooks._process_key_event(hooks_module.WM_KEYUP, 0x1B)
+        hooks.set_escape_wanted(False)
+        after = hooks._process_key_event(hooks_module.WM_KEYDOWN, 0x1B)
+        check("Esc 兜底：仅在截图/录制态吞掉按键并通知一次取消",
+              off_dn is False and off_up is False and on_dn is True and on_repeat is True
+              and on_up is True and after is False and esc_events == [1]
+              and 0x1B not in hooks._consumed_vks,
+              f"off={off_dn}/{off_up} on={on_dn}/{on_repeat}/{on_up} after={after} events={esc_events}")
     finally:
         hooks_module.modifier_flags = original
     hooks.stop()

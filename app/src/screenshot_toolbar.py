@@ -40,9 +40,7 @@ TEXT_ACTIONS: list[tuple[str, str, str, bool]] = [
 OUTPUT_ACTIONS: list[tuple[str, str, str, bool]] = [
     ("pin", "钉在桌面", "把标注后的图片钉在桌面原位", False),
     ("gif", "录制 GIF", "按原选区录制 GIF（录制的是原桌面动态区域）", False),
-    ("save", "保存", "保存为 PNG (Ctrl+S)", False),
-    ("copy", "复制", "复制标注后的图片并关闭 (Ctrl+C / Enter)", True),
-    ("cancel", "关闭", "关闭并放弃这次截图 (Esc)", False),
+    ("save", "保存", "保存为 PNG (Ctrl+S)；复制用 Ctrl+C / Enter，取消用 Esc", True),
 ]
 #: 工具栏上用短文案，图标 / 名称与截图编辑器里的 TOOLS 一一对应。
 TOOL_LABELS: dict[str, str] = {
@@ -267,6 +265,13 @@ class ScreenshotInlineToolbar(QFrame):
             button.clicked.connect(lambda checked=False, a=action: self.action_triggered.emit(a))
             self.action_buttons[action] = button
             self._output_items.append(button)
+        # 宽屏三行按“内容宽度接近”排：
+        #   第一行：四个划词动作 | 撤销 / 重做 | 保存
+        #   第二行：八个标注工具
+        #   第三行：色板 / 字号 | 钉在桌面 / 录制 GIF
+        # 「复制」「关闭」不再做按钮（快捷键仍是 Ctrl+C / Enter 复制、Esc 取消）。
+        self._save_items = [self.action_buttons["save"]]
+        self._pin_gif_items = [self.action_buttons["pin"], self.action_buttons["gif"]]
 
     def _apply_style(self) -> None:
         light = styles.is_light()
@@ -451,14 +456,23 @@ class ScreenshotInlineToolbar(QFrame):
             widget.ensurePolished()
         avail = max(80, max_width - (_ROOT_MARGINS[0] + _ROOT_MARGINS[2]) - 2)
 
-        # 首选：三行 —— 划词动作 / 标注工具 / 样式+历史+输出。
-        # 后三组可以在同一行时尽量同排；排不下就自然折到下一行（按钮级零裁切）。
-        rows: list[list] = []
-        self._append_segment(rows, self._text_items, avail, always_new=True)
-        self._append_segment(rows, self._tool_items, avail, always_new=True)
-        self._append_segment(rows, self._style_items, avail, always_new=True)
-        self._append_segment(rows, self._history_items, avail)
-        self._append_segment(rows, self._output_items, avail)
+        # 首选（宽屏 / 常见窗口）：三行自然宽度都在 ~450–465px，基本等宽。
+        balanced = [
+            self._text_items + [_SEP] + self._history_items + [_SEP] + self._save_items,
+            list(self._tool_items),
+            self._style_items + [_SEP] + self._pin_gif_items,
+        ]
+        if all(self._measure_row(row) <= avail for row in balanced):
+            rows: list[list] = balanced
+        else:
+            # 窄屏 / 极小选区：退回流式折行，按按钮切分，保证全部留在栏内。
+            rows = []
+            self._append_segment(rows, self._text_items, avail, always_new=True)
+            self._append_segment(rows, self._tool_items, avail, always_new=True)
+            self._append_segment(rows, self._style_items, avail, always_new=True)
+            self._append_segment(rows, self._history_items, avail)
+            self._append_segment(rows, self._save_items, avail)
+            self._append_segment(rows, self._pin_gif_items, avail)
 
         self._arrange(rows)
         self._root.invalidate()
