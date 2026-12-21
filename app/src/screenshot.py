@@ -942,6 +942,7 @@ class ScreenshotOverlay(QWidget):
             canvas.setGeometry(self._selection)
             canvas.copy_requested.connect(lambda: self._finish("copy"))
             canvas.changed.connect(self._on_annotation_changed)
+            canvas.style_sync.connect(self._sync_inline_style)
             toolbar = ScreenshotInlineToolbar(self)
             toolbar.action_triggered.connect(self._on_inline_action)
             toolbar.tool_selected.connect(self._on_inline_tool)
@@ -1063,6 +1064,13 @@ class ScreenshotOverlay(QWidget):
     def _on_annotation_changed(self) -> None:
         if self._toolbar is not None and self._doc is not None:
             self._toolbar.set_history(bool(self._doc.ops), bool(self._doc.redo_stack))
+
+    def _sync_inline_style(self, width: int, color: str) -> None:
+        """点选已有文字时，把它的线宽（字号）和颜色回填到工具栏。"""
+        if self._toolbar is None:
+            return
+        self._toolbar.set_width(int(width))
+        self._toolbar.select_color(str(color), emit=False)
 
     def _on_inline_action(self, action: str) -> None:
         if action == "cancel":

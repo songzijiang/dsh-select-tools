@@ -134,9 +134,13 @@ def main() -> int:
     app.processEvents()
     check("录制成功开始", started and rec.state == "recording", rec.state)
     check("录制控制条已创建并显示", rec._bar is not None and rec._bar.isVisible())
+    bar_geometry = rec._bar.geometry() if rec._bar is not None else None
     pump(0.45)
     frames_before_pause = rec.frame_count
     check("10fps 下约 0.45 秒录到多帧", frames_before_pause >= 3, f"{frames_before_pause} 帧")
+    check("计时 / 帧数更新不抖动控制条位置与尺寸",
+          rec._bar is not None and rec._bar.geometry() == bar_geometry,
+          f"{bar_geometry} -> {rec._bar.geometry() if rec._bar is not None else None}")
     check("控制条文字实时更新", "帧" in rec._bar.label.text() if rec._bar else False,
           rec._bar.label.text() if rec._bar else "")
 
@@ -259,6 +263,15 @@ def main() -> int:
             window.show()
             pump(0.1)
             check("GIF 结果预览窗创建成功", window.isVisible() and window.movie.isValid() or window.isVisible())
+            probe = result_path.with_name(result_path.name + ".lockprobe")
+            unlocked = False
+            try:
+                os.replace(result_path, probe)
+                os.replace(probe, result_path)
+                unlocked = True
+            except OSError:
+                pass
+            check("预览窗打开时 GIF 文件不被锁定（可改名 / 删除）", unlocked, str(result_path.name))
             window._copy_path()
             check("结果窗复制路径写入剪贴板", QApplication.clipboard().text() == str(result_path))
             window.close()

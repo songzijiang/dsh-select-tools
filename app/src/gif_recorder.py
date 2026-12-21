@@ -13,7 +13,18 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRect, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QBuffer,
+    QByteArray,
+    QIODevice,
+    QObject,
+    QRect,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -131,6 +142,8 @@ class GifRecordBar(QWidget):
         layout.addWidget(self.dot)
         self.label = QLabel("REC 0.0s · 0 帧")
         self.label.setObjectName("RecordText")
+        # 固定足够放最长文案的宽度：更新计时只重绘文字，不再每帧 adjustSize 抖一下。
+        self.label.setMinimumWidth(150)
         layout.addWidget(self.label)
         self.hint = QLabel("Enter 完成 · Esc 取消 · Space 暂停")
         self.hint.setObjectName("RecordHint")
@@ -174,7 +187,6 @@ class GifRecordBar(QWidget):
         state = "已暂停" if paused else "REC"
         self.label.setText(f"{state} {elapsed:.1f}s · {frames} 帧")
         self.pause_button.setText("继续" if paused else "暂停")
-        self.adjustSize()
 
     def keyPressEvent(self, event):  # noqa: N802
         key = event.key()
@@ -189,19 +201,9 @@ class GifRecordBar(QWidget):
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
-        # 录制控制条尽量别被录进 GIF：Win10 2004+ 可让窗口不参与屏幕捕获。
-        # 老系统/不支持的平台忽略失败，控制条本来就放在选区外。
-        if os.name == "nt":
-            try:
-                import ctypes
-
-                user32 = ctypes.windll.user32
-                user32.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-                user32.SetWindowDisplayAffinity.restype = ctypes.c_int
-                if not user32.SetWindowDisplayAffinity(ctypes.c_void_p(int(self.winId())), 0x11):
-                    logger.debug("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 不受支持")
-            except Exception:
-                logger.debug("设置录制条不参与抓屏失败（忽略）", exc_info=True)
+        # 不调用 SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)：实测在部分 Win11
+        # DWM 组合下，无 owner 的 Qt.Tool 无边框窗口被标记后整扇控制条会从屏幕上消失。
+        # 控制条本来就放在选区外（上下留 10px），靠位置不进录制区域即可。
 
     def dismiss(self) -> None:
         self._dismissed = True
@@ -237,7 +239,13 @@ class GifResultWindow(QWidget):
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setMinimumSize(160, 100)
         image_size = QImage(str(self.path)).size()
-        self.movie = QMovie(str(self.path))
+        # 不能把磁盘路径交给 QMovie：QMovie 会一直占着 GIF 的文件句柄，窗口关闭 /
+        # 销毁后仍可能不释放，用户就会看到「文件已在 Python launcher (windowed) 中
+        # 打开」、删不掉。一次性读进内存，用 QBuffer 喂给 QMovie，原文件立刻自由。
+        self._movie_buffer = QBuffer(self)
+        self._movie_buffer.setData(QByteArray(self.path.read_bytes()))
+        self._movie_buffer.open(QIODevice.ReadOnly)
+        self.movie = QMovie(self._movie_buffer, QByteArray(b"gif"), self)
         self.movie.setCacheMode(QMovie.CacheAll)
         if image_size.width() > 0 and image_size.height() > 0:
             factor = min(1.0, 360.0 / image_size.width(), 260.0 / image_size.height())
@@ -291,7 +299,7 @@ class GifResultWindow(QWidget):
                 padding: 5px 9px; font-size: 12px;
             }}
             QPushButton:hover {{ background: rgba(128, 128, 128, 0.18); }}
-            QPushButton#ResultPrimary {{ background: {styles.ACCENT}; color: {styles.ON_ACCENT}; border-color: {styles.ACCENT}; }}
+            QPushButton#ResultPrimary {{ background: {styles.ACCENT}; color: #ffffff; border-color: {styles.ACCENT}; }}
             """
         )
         self.adjustSize()
@@ -313,6 +321,7 @@ class GifResultWindow(QWidget):
     def closeEvent(self, event):  # noqa: N802
         try:
             self.movie.stop()
+            self._movie_buffer.close()
         except Exception:
             pass
         super().closeEvent(event)
@@ -436,6 +445,9 @@ class GifRecorder(QObject):
         self._timer.start()
 
         self._bar = GifRecordBar(self)
+        # 先把窗口定到最终位置再 show，避免首帧先闪在 (0,0) 再跳过去；
+        # show 之后按真实窗口尺寸再定位一次并确保置顶。
+        self._position_bar()
         self._bar.show()
         self._bar.raise_()
         self._bar.activateWindow()
@@ -443,10 +455,33 @@ class GifRecorder(QObject):
         self._position_bar()
         self._update_bar()
         self.state_changed.emit("recording")
-        self._tick()
-        if self._state == "idle":
-            return False
-        return True
+        logger.info(
+            "GIF 控制条已显示：rect=%s visible=%s hwnd=%s",
+            self._bar.geometry().getRect(), self._bar.isVisible(), int(self._bar.winId()),
+        )
+        # 首帧放到下一轮事件循环：先让控制条完成第一次绘制，避免全屏抓帧卡住首帧上屏。
+        QTimer.singleShot(0, self._tick)
+        # 某些 Win11 组合下刚 show 的顶层 Tool 窗可能被前台切换压到后面，稍后再提一次。
+        QTimer.singleShot(120, self._ensure_bar_visible)
+        return self._state == "recording"
+
+    def _ensure_bar_visible(self) -> None:
+        """录制开始后的兜底：确认控制条确实可见且仍在选区旁。"""
+        bar = self._bar
+        if bar is None or self._state not in ("recording", "paused"):
+            return
+        try:
+            if not bar.isVisible():
+                bar.show()
+            bar.raise_()
+            self._position_bar()
+        except RuntimeError:
+            self._bar = None
+            return
+        logger.info(
+            "GIF 控制条确认：rect=%s visible=%s",
+            bar.geometry().getRect(), bar.isVisible(),
+        )
 
     def _position_bar(self) -> None:
         bar = self._bar
@@ -515,7 +550,6 @@ class GifRecorder(QObject):
             return
         try:
             self._bar.update_info(self._elapsed(), len(self._frames), self._state == "paused")
-            self._position_bar()
         except RuntimeError:
             self._bar = None
 
@@ -632,6 +666,7 @@ class GifRecorder(QObject):
                 )
                 window.show()
                 window.raise_()
+                window.activateWindow()
             except Exception:
                 logger.warning("显示 GIF 结果窗失败", exc_info=True)
 

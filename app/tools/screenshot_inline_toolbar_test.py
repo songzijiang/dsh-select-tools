@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""截图内联两行工具栏（类 Snipaste 流程）离屏测试。
+"""截图内联三行工具栏（类 Snipaste 流程）离屏测试。
 
-覆盖：两行布局与窄屏排版、焦点归属、画布贴合 / 高 DPI 映射、8 种标注复用、
+覆盖：三行布局 / 无标题说明 / 窄屏流式排版 / 线宽步进器、焦点归属、画布贴合 / 高 DPI 映射、8 种标注复用、
 文字内联输入、带标注导出、原位钉桌面 / GIF 延迟抓帧、选区外点击保护、F1 重开前置逻辑。
 
 用法：python app/tools/screenshot_inline_toolbar_test.py
@@ -71,10 +71,10 @@ class FakeKey:
 
 
 def main() -> int:
-    from PySide6.QtCore import QPointF, QRect, Qt
+    from PySide6.QtCore import QPoint, QPointF, QRect, Qt
     from PySide6.QtGui import QColor, QPixmap
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QLabel
 
     app = QApplication.instance() or QApplication(sys.argv)
     from src import styles
@@ -92,11 +92,21 @@ def main() -> int:
     app.processEvents()
     size = bar.fit_width(1400)
     app.processEvents()
-    check("宽屏：工具栏恰好两行", len(bar._rows) == 2, str([len(r) for r in bar._rows]))
-    check("宽屏：第一行只放截图划词动作（+ 标题）",
-          list(bar._rows[0]) == [bar._text_group] and len(bar._rows[0]) == 1)
-    check("宽屏：第二行放标注工具 / 样式 / 历史 / 输出动作",
-          list(bar._rows[1]) == [bar._tools_group, bar._style_group, bar._history_group, bar._output_group])
+    check("宽屏：工具栏恰好三行", len(bar._rows) == 3, str([len(r) for r in bar._rows]))
+    check("宽屏：第一行只放四个划词动作",
+          all(bar.row_index_of_button(bar.action_buttons[a]) == 0 for a, *_ in TEXT_ACTIONS),
+          str([bar.row_index_of_button(bar.action_buttons[a]) for a, *_ in TEXT_ACTIONS]))
+    check("宽屏：第二行只放八个标注工具",
+          all(bar.row_index_of_button(button) == 1 for button in bar.tool_buttons.values()),
+          str([bar.row_index_of_button(button) for button in bar.tool_buttons.values()]))
+    row2_widgets = [*bar.swatches.values(), bar.width_spin, bar.undo_button, bar.redo_button,
+                    *(bar.action_buttons[a] for a, *_ in OUTPUT_ACTIONS)]
+    check("宽屏：第三行放色板 / 线宽 / 撤销重做 / 输出动作",
+          all(bar.row_index_of_button(widget) == 2 for widget in row2_widgets),
+          str([bar.row_index_of_button(widget) for widget in row2_widgets]))
+    labels = [label.text() for label in bar.findChildren(QLabel)]
+    check("标题说明「截图划词」「截图操作」已移除",
+          not any("截图划词" in text or "截图操作" in text for text in labels), str(labels))
     check("工具栏文案：划词动作是截图翻译 / 仅取文字 / 记录 / 发给 DSH",
           [b.text() for b in (bar.action_buttons[a] for a, *_ in TEXT_ACTIONS)]
           == ["截图翻译", "仅取文字", "记录", "发给 DSH"],
@@ -107,7 +117,7 @@ def main() -> int:
     check("工具栏：8 个标注工具按钮（矩形…序号）",
           list(bar.tool_buttons) == [k for k, _l, _t in TOOLS]
           and all(bar.tool_buttons[k].text() == TOOL_LABELS[k] for k in bar.tool_buttons))
-    check("工具栏：7 个色板 + 线宽 + 撤销 / 重做",
+    check("工具栏：7 个色板 + 线宽步进器 + 撤销 / 重做",
           list(bar.swatches) == SWATCHES and bar.width_spin.value() == DEFAULT_WIDTH
           and bar.undo_button.text() == "撤销" and bar.redo_button.text() == "重做")
     for name, button in list(bar.action_buttons.items()) + list(bar.tool_buttons.items()):
@@ -116,55 +126,88 @@ def main() -> int:
             break
     else:
         check("工具栏所有按钮 NoFocus（不抢画布键盘焦点）", True)
-    check("线宽输入框不抢焦点（NoFocus）",
+    check("线宽步进器不抢焦点（NoFocus）",
           bar.width_spin.focusPolicy() == Qt.NoFocus
-          and bar.width_spin.lineEdit() is not None
-          and bar.width_spin.lineEdit().focusPolicy() == Qt.NoFocus)
-    check("第一行在第二行上方（几何）",
+          and bar.width_spin.minus_button.focusPolicy() == Qt.NoFocus
+          and bar.width_spin.plus_button.focusPolicy() == Qt.NoFocus)
+    check("三行从上到下依次是划词 / 工具 / 样式输出（几何）",
           bar.action_buttons["translate"].mapTo(bar, bar.action_buttons["translate"].rect().center()).y()
-          < bar.tool_buttons["rect"].mapTo(bar, bar.tool_buttons["rect"].rect().center()).y())
-    check("宽屏紧凑：高度只容纳两行 68px 左右", 60 <= size.height() <= 78, str(size))
-    check("宽屏：第一行宽 ≤ 工具栏总宽（左对齐）", bar._text_group.sizeHint().width() <= size.width())
+          < bar.tool_buttons["rect"].mapTo(bar, bar.tool_buttons["rect"].rect().center()).y()
+          < bar.swatches[SWATCHES[0]].mapTo(bar, bar.swatches[SWATCHES[0]].rect().center()).y())
+    check("宽屏紧凑：三行高度约 118px", 106 <= size.height() <= 134, str(size))
+    check("宽屏：工具栏宽度明显收窄（≤ 900px）", size.width() <= 900, str(size))
+
+    def all_inside(parent, widgets) -> bool:
+        for widget in widgets:
+            top_left = widget.mapTo(parent, QPoint(0, 0))
+            if (top_left.x() < 0 or top_left.y() < 0
+                    or top_left.x() + widget.width() > parent.width()
+                    or top_left.y() + widget.height() > parent.height()):
+                return False
+        return True
+
+    core_widgets = [*bar.action_buttons.values(), *bar.tool_buttons.values(),
+                    *bar.swatches.values(), bar.width_spin,
+                    bar.undo_button, bar.redo_button]
+    check("宽屏：所有控件都在工具栏内（无重叠裁切）", all_inside(bar, core_widgets))
+
+    # 线宽步进器：− / 数字 / + 横向排开，到边界会禁用，不抢焦点。
+    before_width = bar.width_spin.value()
+    bar.width_spin.plus_button.click()
+    plus_ok = bar.width_spin.value() == min(24, before_width + 1)
+    bar.width_spin.setValue(1)
+    bar.width_spin.minus_button.click()
+    low_ok = bar.width_spin.value() == 1 and not bar.width_spin.minus_button.isEnabled()
+    bar.width_spin.setValue(24)
+    bar.width_spin.plus_button.click()
+    high_ok = bar.width_spin.value() == 24 and not bar.width_spin.plus_button.isEnabled()
+    bar.width_spin.setValue(DEFAULT_WIDTH)
+    check("线宽步进器：+ / − 可点、1–24 钳制、边界禁用",
+          plus_ok and low_ok and high_ok and bar.width_spin.width() >= 76,
+          f"value={bar.width_spin.value()} width={bar.width_spin.width()}")
 
     narrow = ScreenshotInlineToolbar()
     narrow.show()
     app.processEvents()
-    narrow.fit_width(760)
+    nsize = narrow.fit_width(760)
     app.processEvents()
-    check("760px 可用宽：仍是两行（撤销 / 输出动作补位到第一行）",
-          len(narrow._rows) == 2 and narrow.row_index_of_button(narrow.action_buttons["pin"]) == 0
-          and narrow.row_index_of_button(narrow.tool_buttons["rect"]) == 1
-          and narrow.row_index_of_button(narrow.action_buttons["translate"]) == 0,
-          str(narrow._rows and [len(r) for r in narrow._rows]))
-    check("760px：宽度不超过可用宽", narrow.width() <= 760, str(narrow.width()))
-    for name, button in list(narrow.action_buttons.items()) + list(narrow.tool_buttons.items()):
-        parent = button.parentWidget()
-        while parent is not None and parent is not narrow:
-            parent = parent.parentWidget()
-        if parent is None or not button.isVisible():
-            check(f"窄屏按钮仍可见可点：{name}", False)
-            break
-    else:
-        check("窄屏补位后所有动作 / 工具按钮仍可见", True)
+    check("760px 可用宽：工具栏不超过可用宽，按按钮级流式折行",
+          nsize.width() <= 760 and 3 <= len(narrow._rows) <= 6,
+          f"size={nsize} rows={[len(r) for r in narrow._rows]}")
+    check("760px：所有控件都在栏内且可见",
+          all_inside(narrow, [*narrow.action_buttons.values(), *narrow.tool_buttons.values(),
+                              *narrow.swatches.values(), narrow.width_spin,
+                              narrow.undo_button, narrow.redo_button])
+          and all(w.isVisible() for w in [*narrow.action_buttons.values(), *narrow.tool_buttons.values()]))
 
-    tiny = ScreenshotInlineToolbar()
-    tiny.fit_width(520)
-    check("极窄屏（520）：允许再折行但不丢按钮且不超宽",
-          len(tiny._rows) >= 3 and tiny.width() <= 520
-          and len(tiny.action_buttons) == len(TEXT_ACTIONS) + len(OUTPUT_ACTIONS))
-    check("fit_width 返回固定尺寸一致", tiny.size() == tiny.fit_width(520))
+    medium = ScreenshotInlineToolbar()
+    medium.show()
+    app.processEvents()
+    msize = medium.fit_width(520)
+    app.processEvents()
+    check("中等窄屏（520）：允许再折行但不丢按钮且不超宽",
+          len(medium._rows) >= 4 and msize.width() <= 520
+          and len(medium.action_buttons) == len(TEXT_ACTIONS) + len(OUTPUT_ACTIONS)
+          and all_inside(medium, [*medium.action_buttons.values(), *medium.tool_buttons.values(),
+                                  *medium.swatches.values(), medium.width_spin,
+                                  medium.undo_button, medium.redo_button]))
+    check("fit_width 返回固定尺寸一致", medium.size() == medium.fit_width(520))
     very_narrow = ScreenshotInlineToolbar()
     very_narrow.show()
     app.processEvents()
     vsize = very_narrow.fit_width(300)
     app.processEvents()
-    check("极窄屏（300）：最多 5 行全部可见，输出按钮不丢（钉桌面 / GIF / 保存 / 复制 / 关闭）",
-          len(very_narrow._rows) == 5 and vsize.width() <= 300
+    check("极窄屏（300）：按按钮级流式折行，全部控件留在栏内且可见",
+          len(very_narrow._rows) >= 6 and vsize.width() <= 300
           and all(b.isVisible() for b in very_narrow.action_buttons.values())
           and all(b.isVisible() for b in very_narrow.tool_buttons.values())
           and very_narrow.undo_button.isVisible() and very_narrow.redo_button.isVisible()
           and all(s.isVisible() for s in very_narrow.swatches.values())
-          and vsize.height() >= 5 * 26,
+          and very_narrow.width_spin.isVisible()
+          and all_inside(very_narrow, [*very_narrow.action_buttons.values(), *very_narrow.tool_buttons.values(),
+                                       *very_narrow.swatches.values(), very_narrow.width_spin,
+                                       very_narrow.undo_button, very_narrow.redo_button])
+          and vsize.height() >= len(very_narrow._rows) * 28,
           f"rows={len(very_narrow._rows)} size={vsize}")
 
     # 信号
@@ -190,7 +233,7 @@ def main() -> int:
     bar.hide()
     bar.deleteLater()
     narrow.deleteLater()
-    tiny.deleteLater()
+    medium.deleteLater()
     very_narrow.deleteLater()
 
     # ============================================================ B. 浮层内联编辑
@@ -469,6 +512,223 @@ def main() -> int:
     overlay.cancel()
     app.processEvents()
 
+    # ---- B5c. 已提交文字：可再次选中 / 改字 / 拖动 / 改字号，全部可撤销
+    overlay, captured, cancelled, gifs = make_overlay()
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["text"].click()
+    app.processEvents()
+    check("文字工具：线宽步进器标签改为字号", toolbar.width_label.text() == "字号")
+    canvas.mousePressEvent(FakeMouse(canvas_point(canvas, 40, 40)))
+    app.processEvents()
+    edit = canvas._text_edit
+    if edit is not None:
+        edit.setText("原文")
+        QTest.keyClick(edit, Qt.Key_Return)
+        app.processEvents()
+    text_ops = [o for o in doc.ops if o.get("type") == "text"]
+    check("文字提交后仍保持选中（没有钉死）",
+          len(text_ops) == 1 and canvas._selected_text is text_ops[0])
+    first = text_ops[0]
+    p_first = canvas_point(canvas, first["x"] + 8, first["y"] + 10)
+    canvas.mousePressEvent(FakeMouse(p_first))
+    canvas.mouseReleaseEvent(FakeMouse(p_first))
+    app.processEvents()
+    edit = canvas._text_edit
+    check("再点已选中的文字：打开预填原文的改字框",
+          edit is not None and edit.text() == "原文")
+    if edit is not None:
+        edit.setText("修改后的长文字")
+        QTest.keyClick(edit, Qt.Key_Return)
+        app.processEvents()
+    check("改字提交回同一个文字 op（不新增）",
+          len(doc.ops) == 1 and doc.ops[0] is first and first.get("text") == "修改后的长文字")
+
+    before_resize = doc.result()
+    toolbar.width_spin.setValue(8)
+    app.processEvents()
+    check("选中文字后改「字号」：同一个 op 变大并重绘",
+          first.get("width") == 8 and first.get("size") == 40
+          and canvas._text_edit is None and doc.result() != before_resize)
+    toolbar.swatches["#0a84ff"].click()
+    app.processEvents()
+    check("选中文字后点色板：直接改这条文字颜色", first.get("color") == "#0a84ff")
+
+    before_pos = (float(first["x"]), float(first["y"]))
+    p_drag = canvas_point(canvas, first["x"] + 10, first["y"] + 12)
+    canvas.mousePressEvent(FakeMouse(p_drag))
+    canvas.mouseMoveEvent(FakeMouse(QPointF(p_drag.x() + 12, p_drag.y() + 5)))
+    canvas.mouseMoveEvent(FakeMouse(QPointF(p_drag.x() + 30, p_drag.y() + 16)))
+    canvas.mouseReleaseEvent(FakeMouse(QPointF(p_drag.x() + 30, p_drag.y() + 16)))
+    app.processEvents()
+    check("按住文字拖动：坐标按画布像素同步平移",
+          abs(first["x"] - before_pos[0] - 30) < 0.01
+          and abs(first["y"] - before_pos[1] - 16) < 0.01
+          and canvas._selected_text is first and canvas._text_edit is None,
+          f"{before_pos} -> ({first['x']},{first['y']})")
+    overlay.keyPressEvent(FakeKey(Qt.Key_Z, Qt.ControlModifier))
+    app.processEvents()
+    undone = doc.ops[0]
+    check("Ctrl+Z 撤回拖动：位置回来了，内容没丢",
+          abs(undone["x"] - before_pos[0]) < 0.01
+          and abs(undone["y"] - before_pos[1]) < 0.01
+          and undone.get("text") == "修改后的长文字" and canvas._selected_text is None)
+    overlay.keyPressEvent(FakeKey(Qt.Key_Y, Qt.ControlModifier))
+    app.processEvents()
+    redone = doc.ops[0]
+    check("Ctrl+Y 重做拖动：位置再次回到拖动后",
+          abs(redone["x"] - before_pos[0] - 30) < 0.01
+          and abs(redone["y"] - before_pos[1] - 16) < 0.01)
+    first = redone
+
+    # 第二条文字；单击未选中的文字只选中，再点才改字
+    canvas.mousePressEvent(FakeMouse(canvas_point(canvas, 230, 150)))
+    app.processEvents()
+    edit2 = canvas._text_edit
+    if edit2 is not None:
+        edit2.setText("第二条")
+        QTest.keyClick(edit2, Qt.Key_Return)
+        app.processEvents()
+    second = doc.ops[-1]
+    check("可继续新建第二条文字并选中它",
+          len(doc.ops) == 2 and second.get("text") == "第二条"
+          and canvas._selected_text is second)
+    p1 = canvas_point(canvas, first["x"] + 12, first["y"] + 12)
+    canvas.mousePressEvent(FakeMouse(p1))
+    canvas.mouseReleaseEvent(FakeMouse(p1))
+    app.processEvents()
+    check("单击未选中的文字只选中、不弹输入框，字号和颜色同步回该文字",
+          canvas._selected_text is first and canvas._text_edit is None
+          and toolbar.width_spin.value() == 8 and toolbar.swatches["#0a84ff"].isChecked()
+          and toolbar.width_label.text() == "字号",
+          f"sel={canvas._selected_text is first} edit={canvas._text_edit}")
+    canvas.mousePressEvent(FakeMouse(p1))
+    canvas.mouseReleaseEvent(FakeMouse(p1))
+    app.processEvents()
+    edit = canvas._text_edit
+    check("再点已选中的文字进入改字", edit is not None and edit.text() == "修改后的长文字")
+    old_text, old_size = first["text"], first["size"]
+    if edit is not None:
+        edit.setText("不要生效")
+        toolbar.width_spin.setValue(12)
+        app.processEvents()
+        QTest.keyClick(edit, Qt.Key_Escape)
+        app.processEvents()
+    check("改已有文字时 Esc 放弃：原字 / 原字号不变，预览和工具栏样式还原",
+          first["text"] == old_text and first["size"] == old_size
+          and canvas._text_edit is None and overlay.isVisible()
+          and canvas._selected_text is first
+          and toolbar.width_spin.value() == 8 and first["size"] == 40)
+
+    # 清空文字再提交 = 删除该 op；可撤销找回
+    canvas.mousePressEvent(FakeMouse(p1))
+    canvas.mouseReleaseEvent(FakeMouse(p1))
+    app.processEvents()
+    edit = canvas._text_edit
+    if edit is not None:
+        edit.setText("")
+        QTest.keyClick(edit, Qt.Key_Return)
+        app.processEvents()
+    check("清空已选文字并提交 = 删除这条文字",
+          len(doc.ops) == 1 and doc.ops[0] is second and canvas._selected_text is None)
+    overlay.keyPressEvent(FakeKey(Qt.Key_Z, Qt.ControlModifier))
+    app.processEvents()
+    check("Ctrl+Z 能找回被清空删除的文字",
+          len(doc.ops) == 2 and any(o.get("text") == "修改后的长文字" for o in doc.ops))
+
+    restored = next(o for o in doc.ops if o.get("text") == "修改后的长文字")
+    p_del = canvas_point(canvas, restored["x"] + 12, restored["y"] + 12)
+    canvas.mousePressEvent(FakeMouse(p_del))
+    canvas.mouseReleaseEvent(FakeMouse(p_del))
+    app.processEvents()
+    check("撤销后点击仍可选中恢复的文字", canvas._selected_text is restored)
+    canvas.keyPressEvent(FakeKey(Qt.Key_Delete))
+    app.processEvents()
+    check("选中文字后按 Delete 删除它",
+          len(doc.ops) == 1 and all(o.get("text") != "修改后的长文字" for o in doc.ops))
+    canvas.undo()
+    app.processEvents()
+    check("Delete 删除也能撤销找回", len(doc.ops) == 2)
+    overlay.cancel()
+    app.processEvents()
+
+    # ---- B5d. DPR 1.25（画布 0.8× 贴合选区）下命中 / 拖动仍按底图像素换算
+    overlay, captured, cancelled, gifs = make_overlay(dpr=1.25, selection=QRect(100, 100, 400, 300))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["text"].click()
+    app.processEvents()
+    canvas.mousePressEvent(FakeMouse(canvas_point(canvas, 100, 100)))
+    app.processEvents()
+    edit = canvas._text_edit
+    if edit is not None:
+        edit.setText("缩放")
+        QTest.keyClick(edit, Qt.Key_Return)
+        app.processEvents()
+    scaled_op = doc.ops[-1]
+    sx0, sy0 = scaled_op["x"], scaled_op["y"]
+    p_scaled = canvas_point(canvas, sx0 + 10, sy0 + 10)
+    canvas.mousePressEvent(FakeMouse(p_scaled))
+    canvas.mouseMoveEvent(FakeMouse(QPointF(p_scaled.x() + 16, p_scaled.y() + 8)))
+    canvas.mouseReleaseEvent(FakeMouse(QPointF(p_scaled.x() + 16, p_scaled.y() + 8)))
+    app.processEvents()
+    check("DPR1.25：拖动文字按底图像素换算（widget +16,+8 → image +20,+10）",
+          abs(scaled_op["x"] - sx0 - 20) < 0.01 and abs(scaled_op["y"] - sy0 - 10) < 0.01
+          and len(doc.ops) == 1, f"{sx0},{sy0} -> {scaled_op['x']},{scaled_op['y']}")
+    overlay.cancel()
+    app.processEvents()
+
+    # ---- B5e. 真实鼠标序列：双击未选中文字进入改字；改字时点空白只提交不新建
+    overlay, captured, cancelled, gifs = make_overlay()
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["text"].click()
+    app.processEvents()
+    canvas.mousePressEvent(FakeMouse(canvas_point(canvas, 40, 40)))
+    app.processEvents()
+    edit = canvas._text_edit
+    if edit is not None:
+        edit.setText("双击改字")
+        QTest.keyClick(edit, Qt.Key_Return)
+        app.processEvents()
+    # 切走再切回文字工具，清掉“刚提交后的选中态”，模拟用户回来双击旧文字
+    toolbar.tool_buttons["rect"].click()
+    app.processEvents()
+    toolbar.tool_buttons["text"].click()
+    app.processEvents()
+    op = doc.ops[0]
+    center = canvas_point(canvas, op["x"] + 10, op["y"] + 10)
+    pt = QPoint(round(center.x()), round(center.y()))
+    QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, pt)
+    app.processEvents()
+    check("真实鼠标：单击未选中的文字只选中",
+          canvas._selected_text is op and canvas._text_edit is None)
+    QTest.mouseDClick(canvas, Qt.LeftButton, Qt.NoModifier, pt)
+    app.processEvents()
+    QTest.mouseRelease(canvas, Qt.LeftButton, Qt.NoModifier, pt)
+    app.processEvents()
+    edit = canvas._text_edit
+    check("真实鼠标：双击已有文字打开改字框（预填原文）",
+          edit is not None and edit.text() == "双击改字")
+    if edit is not None:
+        edit.setText("双击改字2")
+        QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, QPoint(300, 250))
+        app.processEvents()
+    check("改字时点空白只提交文字、不立刻新建第二条",
+          canvas._text_edit is None and len(doc.ops) == 1
+          and doc.ops[0].get("text") == "双击改字2"
+          and canvas._selected_text is doc.ops[0])
+    QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, QPoint(300, 250))
+    app.processEvents()
+    check("提交后下一次点击空白才新建文字",
+          canvas._text_edit is not None and canvas._text_meta is not None)
+    canvas.cancel_text()
+    overlay.cancel()
+    app.processEvents()
+
     # ---- B6. 双击画布 = 复制并关闭（矩形工具下双击不留下零面积形状）
     overlay, captured, cancelled, gifs = make_overlay()
     overlay._enter_edit()
@@ -552,7 +812,7 @@ def main() -> int:
     g = toolbar.geometry()
     check("全屏选区：工具栏贴底、完整位于屏内且宽度自适应",
           g.left() >= 8 and g.right() <= overlay.width() - 8
-          and g.bottom() <= overlay.height() - 8 and g.top() >= 8 and g.height() <= 100
+          and g.bottom() <= overlay.height() - 8 and g.top() >= 8 and g.height() <= 140
           and g.top() >= overlay._selection.top(), str(g))
     close_overlay(overlay)
 
