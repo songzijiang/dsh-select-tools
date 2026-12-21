@@ -92,6 +92,27 @@ def main() -> int:
 
     pixmap = make_pixmap()
 
+    def begin_inline(region, *, width=760, height=560, dpr=1.0):
+        """把应用的真实浮层置成冻结底图 + 选区，直接进入内联标注（不弹窗口）。"""
+        overlay = controller.overlay
+        if overlay.isVisible():
+            overlay.cancel()
+            app.processEvents()
+        overlay.hide()
+        background = QPixmap(max(1, int(round(width * dpr))), max(1, int(round(height * dpr))))
+        background.fill(QColor("#20303f"))
+        if dpr != 1.0:
+            background.setDevicePixelRatio(dpr)
+        overlay._background = background
+        overlay._background_dpr = float(dpr)
+        overlay.setGeometry(0, 0, width, height)
+        overlay._selection = QRect(region)
+        overlay.show()
+        app.processEvents()
+        entered = overlay._enter_edit()
+        app.processEvents()
+        return overlay, entered
+
     # ------------------------------------------------ 默认快捷键 & 钩子注册
     check("全新配置截图键是 f1", controller.cfg.get("hotkey") == "f1")
     check("应用注册的截图热键是 f1（无修饰）",
@@ -118,36 +139,39 @@ def main() -> int:
     check("Esc 关闭后贴图记录清空", controller.pin_manager.count == 0
           and json.loads((DATA / "pins.json").read_text(encoding="utf-8")) == [])
 
-    # ------------------------------------------------ 浮层 captured → 记录原选区 → 打开编辑器
-    overlay_region = QRect(50, 60, 220, 130)
-    controller.overlay.last_region = QRect(overlay_region)
-    controller.overlay.captured.emit(pixmap, "edit")
+    # ------------------------------------------------ 0.9.1：选完留在冻结浮层里内联标注
+    inline_region = QRect(40, 36, 300, 170)
+    overlay, entered = begin_inline(inline_region)
+    check("默认流程：内联标注在浮层内直接进入，不创建独立编辑窗口",
+          entered and overlay.is_editing and overlay.isVisible()
+          and controller._editor is None
+          and overlay._canvas is not None and overlay._toolbar is not None
+          and overlay._canvas.parent() is overlay and overlay._toolbar.parent() is overlay
+          and overlay._canvas.geometry() == inline_region)
+    check("内联标注不产生任何额外的顶层编辑窗口",
+          not any(w is not overlay and type(w).__name__ == "ScreenshotEditor" and w.isVisible()
+                  for w in QApplication.topLevelWidgets()))
+    overlay.cancel()
     app.processEvents()
-    editor = controller._editor
-    check("浮层 captured 经 app 打开编辑器并保留原选区几何",
-          editor is not None and editor.isVisible()
-          and QRect(getattr(editor, "capture_region", QRect())) == overlay_region,
-          str(getattr(editor, "capture_region", None)))
-    if editor is not None:
-        editor._cancel()
-        app.processEvents()
-    check("取消后编辑器与捕获区域引用释放", controller._editor is None)
+    check("取消后浮层底图 / 画布 / 工具栏引用释放",
+          not overlay.isVisible() and not overlay.is_editing
+          and overlay._doc is None and overlay._canvas is None and overlay._toolbar is None
+          and overlay._background is None)
 
-    # ------------------------------------------------ 标注 → 钉桌面（标注后的图）
-    controller._on_screenshot(pixmap, "edit")
-    app.processEvents()
-    editor = controller._editor
-    check("截图动作 edit 打开标注编辑器", editor is not None and editor.isVisible())
-    check("标注编辑器被认作自己的浮窗",
-          editor is not None and controller._widget_is_own_float(editor) is True)
-    if editor is not None:
-        editor.doc.add({"type": "rect", "p1": [20, 20], "p2": [140, 100], "color": "#ff3b30", "width": 4})
-        edited_width = editor.doc.base.width()
-        editor._finish("pin")
+    # ------------------------------------------------ 标注 → 钉桌面（标注后的图，原位）
+    overlay, entered = begin_inline(inline_region)
+    check("准备内联标注（钉桌面测试）", entered and overlay._doc is not None)
+    if overlay._doc is not None:
+        overlay._doc.add({"type": "rect", "p1": [20, 20], "p2": [140, 100], "color": "#ff3b30", "width": 4})
+        overlay._finish("pin")
         app.processEvents()
-        check("编辑器「钉在桌面」把标注后的图加入贴图管理",
-              controller._editor is None and controller.pin_manager.count == 1)
+        check("内联标注后「钉在桌面」：标注图加入贴图管理并清理浮层",
+              not overlay.isVisible() and overlay._canvas is None and overlay._toolbar is None
+              and controller._editor is None and controller.pin_manager.count == 1)
         pinned = controller.pin_manager.pins()[0] if controller.pin_manager.pins() else None
+        check("「钉在桌面」的位置与大小沿用原选区全局坐标",
+              pinned is not None and pinned.geometry() == inline_region,
+              f"{pinned.geometry() if pinned else '无'} vs {inline_region}")
         if pinned is not None:
             # 图片里矩形边框区域应出现红色像素（标注被合成进贴图）；边框有 4px 线宽，取整块区域
             red_pixels = sum(
@@ -162,58 +186,52 @@ def main() -> int:
             app.processEvents()
         check("清理后贴图数量归零", controller.pin_manager.count == 0)
 
-    # ------------------------------------------------ 标注 → 复制
-    controller._on_screenshot(pixmap, "edit")
-    app.processEvents()
-    editor = controller._editor
-    if editor is not None:
-        editor.doc.add({"type": "pen", "points": [[10, 10], [100, 100]], "color": "#ffffff", "width": 5})
-        editor._finish("copy")
+    # ------------------------------------------------ 标注 → 复制；不误弹旧划词工具栏
+    overlay, entered = begin_inline(inline_region)
+    if overlay._doc is not None:
+        overlay._doc.add({"type": "pen", "points": [[10, 10], [100, 100]], "color": "#ffffff", "width": 5})
+        overlay._finish("copy")
         app.processEvents()
         clip = QApplication.clipboard().pixmap()
-        check("编辑器「复制并关闭」写进剪贴板且尺寸正确",
-              controller._editor is None and clip.width() == 360 and clip.height() == 220,
-              f"{clip.width()}x{clip.height()}")
+        check("内联「复制」写进剪贴板：尺寸 = 选区物理尺寸且带标注",
+              not overlay.isVisible() and overlay._canvas is None
+              and clip.width() == inline_region.width() and clip.height() == inline_region.height()
+              and clip.toImage().pixelColor(50, 50).lightness() > 180,
+              f"{clip.width()}x{clip.height()} p={clip.toImage().pixelColor(50, 50).name()}")
     else:
-        check("编辑器打开（复制测试）", False)
+        check("准备内联标注（复制测试）", False)
 
-    # 编辑器里 Ctrl+C 之后 200ms 不能弹出旧划词的图片工具栏
     check("测试前提：旧划词工具栏未显示", not controller.toolbar.isVisible())
     controller._show_copy_popup()
     app.processEvents()
-    check("截图编辑器复制后不误弹划词工具栏", not controller.toolbar.isVisible())
+    check("截图复制后不误弹划词工具栏", not controller.toolbar.isVisible())
     controller._clip_ignore_until = 0.0
-    controller._on_screenshot(pixmap, "edit")
-    app.processEvents()
-    editor = controller._editor
-    if editor is not None:
-        controller._on_user_copy()
-        deadline = time.monotonic() + 0.4
-        while time.monotonic() < deadline:
-            app.processEvents()
-            time.sleep(0.01)
-        check("编辑器开着时 Ctrl+C（比如复制框内文字）也不弹划词工具栏",
-              not controller.toolbar.isVisible())
-        editor._cancel()
+    overlay, entered = begin_inline(inline_region)
+    controller._on_user_copy()
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
         app.processEvents()
-    else:
-        check("编辑器开着时 Ctrl+C（比如复制框内文字）也不弹划词工具栏", False, "编辑器未打开")
+        time.sleep(0.01)
+    check("内联标注浮层开着时 Ctrl+C（比如复制框内文字）也不弹划词工具栏",
+          not controller.toolbar.isVisible())
+    overlay.cancel()
+    app.processEvents()
 
     # ------------------------------------------------ 标注 → 保存
     before = set((DATA / "captures").glob("capture-*.png")) if (DATA / "captures").exists() else set()
-    controller._on_screenshot(pixmap, "edit")
-    app.processEvents()
-    editor = controller._editor
-    if editor is not None:
-        editor.doc.add({"type": "step", "x": 80, "y": 80, "number": 1, "radius": 15,
-                        "color": "#ff3b30", "width": 3})
-        editor._finish("save")
+    overlay, entered = begin_inline(inline_region)
+    if overlay._doc is not None:
+        overlay._doc.add({"type": "step", "x": 80, "y": 80, "number": 1, "radius": 15,
+                          "color": "#ff3b30", "width": 3})
+        overlay._finish("save")
         app.processEvents()
         after = set((DATA / "captures").glob("capture-*.png"))
-        check("编辑器「保存」把标注后的图写成 PNG", len(after - before) == 1 and controller._editor is None,
+        check("内联「保存」把带标注的图写成 PNG 并关闭浮层",
+              len(after - before) == 1 and not overlay.isVisible()
+              and overlay._canvas is None and overlay._toolbar is None and controller._editor is None,
               str([p.name for p in after - before]))
     else:
-        check("编辑器打开（保存测试）", False)
+        check("准备内联标注（保存测试）", False)
 
     # ------------------------------------------------ 钉在桌面：沿用原截图的屏幕位置和大小
     avail = QGuiApplication.primaryScreen().availableGeometry()
@@ -221,67 +239,150 @@ def main() -> int:
         avail.left() + 24, avail.top() + 24,
         min(260, max(60, avail.width() - 48)), min(160, max(60, avail.height() - 48)),
     )
-    controller._on_screenshot(pixmap, "edit", capture_region=origin_region)
-    app.processEvents()
-    editor = controller._editor
-    if editor is not None:
-        editor._finish("pin")
+    overlay, entered = begin_inline(origin_region)
+    if overlay._doc is not None:
+        overlay._finish("pin")
         app.processEvents()
         pinned = controller.pin_manager.pins()[0] if controller.pin_manager.pins() else None
-        check("编辑器「钉在桌面」窗口几何 = 原截图屏幕位置与大小",
-              pinned is not None and pinned.geometry() == origin_region,
+        check("内联「钉在桌面」窗口几何 = 原截图屏幕位置与大小",
+              pinned is not None and pinned.geometry() == origin_region
+              and overlay._canvas is None and controller._editor is None,
               f"{pinned.geometry() if pinned else '无'} vs {origin_region}")
         if pinned is not None:
             pinned.keyPressEvent(FakeKey(Qt.Key_Escape))
             app.processEvents()
     else:
-        check("编辑器「钉在桌面」窗口几何 = 原截图屏幕位置与大小", False, "编辑器未打开")
+        check("内联「钉在桌面」窗口几何 = 原截图屏幕位置与大小", False, "未进入内联标注")
     check("原位置钉桌面测试清理完成", controller.pin_manager.count == 0)
 
-    # 编辑器里的「录制 GIF」沿用原区域交给录制器
+    # 内联的「录制 GIF」沿用原区域交给录制器
     gif_calls: list[QRect] = []
-    original_start_gif = controller.start_gif_recording
-    controller.start_gif_recording = lambda region: gif_calls.append(QRect(region))
-    controller.open_screenshot_editor(pixmap, origin_region)
-    app.processEvents()
-    editor = controller._editor
     try:
-        if editor is not None:
-            editor._finish("gif")
+        controller.overlay.gif_requested.disconnect()
+    except Exception:
+        pass
+    controller.overlay.gif_requested.connect(lambda region: gif_calls.append(QRect(region)))
+    try:
+        overlay, entered = begin_inline(origin_region)
+        overlay._finish("gif")
         app.processEvents()
-        check("点录制 GIF 后编辑窗先关闭", controller._editor is None)
-        deadline = time.monotonic() + 0.6
+        check("点「录制 GIF」后内联浮层先关闭并清理",
+              not overlay.isVisible() and overlay._canvas is None and overlay._toolbar is None)
+        deadline = time.monotonic() + 0.8
         while not gif_calls and time.monotonic() < deadline:
             app.processEvents()
             time.sleep(0.01)
     finally:
-        controller.start_gif_recording = original_start_gif
-    check("编辑器「录制 GIF」把原截图区域交给录制器",
-          len(gif_calls) == 1 and gif_calls[0] == origin_region
-          and controller._editor is None, str(gif_calls))
+        try:
+            controller.overlay.gif_requested.disconnect()
+        except Exception:
+            pass
+        controller.overlay.gif_requested.connect(controller.start_gif_recording)
+    check("内联「录制 GIF」把原选区全局坐标交给录制器",
+          len(gif_calls) == 1 and gif_calls[0] == origin_region, str(gif_calls))
 
-    # ------------------------------------------------ 编辑器开着时再按 F1：关旧编辑并重新截图
-    controller._on_screenshot(pixmap, "edit")
-    app.processEvents()
-    editor = controller._editor
-    check("再次打开编辑器（截图守卫测试）", editor is not None and editor.isVisible())
-    old_editor_cancelled: list[int] = []
-    if editor is not None:
-        editor.cancelled.connect(lambda: old_editor_cancelled.append(1))
+    # ------------------------------------------------ 内联标注开着时再按 F1：取消旧标注并重新截图
+    overlay, entered = begin_inline(inline_region)
+    check("再次进入内联标注（F1 守卫测试）", entered and overlay.is_editing)
+    old_cancelled: list[int] = []
+    overlay.cancelled.connect(lambda: old_cancelled.append(1))
     opened_begin: list[int] = []
-    original_begin_overlay = controller._begin_overlay
-    controller._begin_overlay = lambda: opened_begin.append(1)
-    controller.start_screenshot()
-    app.processEvents()
-    deadline = time.monotonic() + 0.5
-    while not opened_begin and time.monotonic() < deadline:
+    # _begin_overlay_timer 是唯一的单次定时器：把它的 timeout 换成计数 spy，验“真的只触发一次”。
+    try:
+        controller._begin_overlay_timer.timeout.disconnect()
+    except Exception:
+        pass
+    controller._begin_overlay_timer.timeout.connect(lambda: opened_begin.append(1))
+    try:
+        controller.start_screenshot()
         app.processEvents()
-        time.sleep(0.01)
-    controller._begin_overlay = original_begin_overlay
-    check("编辑窗口开着时再按 F1：关闭旧编辑并进入新的截图流程",
-          controller._editor is None and opened_begin == [1]
-          and old_editor_cancelled == [1],
-          f"editor={controller._editor} opened={opened_begin}")
+        deadline = time.monotonic() + 0.6
+        while not opened_begin and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+    finally:
+        try:
+            controller._begin_overlay_timer.timeout.disconnect()
+        except Exception:
+            pass
+        controller._begin_overlay_timer.timeout.connect(controller._begin_overlay)
+    check("内联标注开着时再按 F1：取消旧标注并进入新的截图流程",
+          opened_begin == [1] and old_cancelled == [1] and not overlay.isVisible()
+          and not overlay.is_editing and overlay._canvas is None and overlay._toolbar is None
+          and overlay._background is None,
+          f"opened={opened_begin} cancelled={old_cancelled} editing={overlay.is_editing}")
+
+    # 120ms 内连按两次 F1：单次定时器被第二次 start 重置，只触发一次，不会叠两层遮罩
+    overlay, entered = begin_inline(inline_region)
+    opened_twice: list[int] = []
+    try:
+        controller._begin_overlay_timer.timeout.disconnect()
+    except Exception:
+        pass
+    controller._begin_overlay_timer.timeout.connect(lambda: opened_twice.append(1))
+    try:
+        controller.start_screenshot()
+        controller.start_screenshot()
+        app.processEvents()
+        deadline = time.monotonic() + 0.6
+        while not opened_twice and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        extra = time.monotonic() + 0.25
+        while time.monotonic() < extra:
+            app.processEvents()
+            time.sleep(0.01)
+    finally:
+        try:
+            controller._begin_overlay_timer.timeout.disconnect()
+        except Exception:
+            pass
+        controller._begin_overlay_timer.timeout.connect(controller._begin_overlay)
+    check("120ms 内连按两次 F1：只重新进入一次截图（定时器重置，不叠遮罩）",
+          opened_twice == [1] and not overlay.isVisible() and not overlay.is_editing
+          and overlay._canvas is None and overlay._toolbar is None,
+          f"opened={opened_twice} editing={overlay.is_editing}")
+
+    # 延迟到点的 _begin_overlay 再复核：浮层已经可见时不能再抓一次屏
+    overlay, entered = begin_inline(inline_region)
+    canvas_before = overlay._canvas
+    controller._begin_overlay()
+    app.processEvents()
+    check("_begin_overlay 在浮层已可见时被守卫拦下（不会抓进旧遮罩）",
+          overlay.isVisible() and overlay.is_editing and overlay._canvas is canvas_before
+          and overlay._background is not None)
+    overlay.cancel()
+    app.processEvents()
+
+    # 全局鼠标手势：截图浮层 / 刚截完的免疫窗 / 指针下是自己 时都不走划词
+    from src import app as app_module
+    controller.cfg["toolbar_enabled"] = True
+    controller.cfg["capture_double_click"] = True
+    seq_before = controller._uia_gesture_seq
+    saved_ignore = controller._ignore_dismiss_until
+    controller._ignore_dismiss_until = time.time() + 0.4
+    controller._on_mouse_gesture(100, 100, False, True, 100, 100)
+    app.processEvents()
+    check("刚截完图的免疫窗内：全局双击手势不触发划词捕获",
+          controller._uia_gesture_seq == seq_before, str(controller._uia_gesture_seq))
+    controller._ignore_dismiss_until = 0.0
+    overlay, entered = begin_inline(inline_region)
+    controller._on_mouse_gesture(100, 100, False, True, 100, 100)
+    app.processEvents()
+    check("截图浮层开着时：全局双击手势不触发划词捕获",
+          controller._uia_gesture_seq == seq_before, str(controller._uia_gesture_seq))
+    overlay.cancel()
+    app.processEvents()
+    original_point_on_own = app_module.point_on_own_window
+    app_module.point_on_own_window = lambda x, y: True
+    try:
+        controller._on_mouse_gesture(100, 100, False, True, 100, 100)
+        app.processEvents()
+    finally:
+        app_module.point_on_own_window = original_point_on_own
+    check("指针下窗口属于自己（物理坐标）：全局手势直接忽略",
+          controller._uia_gesture_seq == seq_before, str(controller._uia_gesture_seq))
+    controller._ignore_dismiss_until = saved_ignore
 
     # ------------------------------------------------ GIF：浮层信号 → 应用 → 录制器 → 文件
     gif_counter = {"n": 0}

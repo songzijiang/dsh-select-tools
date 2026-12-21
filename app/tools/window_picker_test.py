@@ -278,7 +278,7 @@ def main() -> int:
     overlay.hide()
     overlay.deleteLater()
 
-    # ------------------------------------------------ 0.9.0 默认流程：选完直接进入截图工具栏
+    # ------------------------------------------------ 0.9.1 默认流程：选完留在浮层里直接标注
     fake = FakePicker()
     overlay, captured = new_overlay(fake, auto_edit=True)
     fake.result = (606, QRect(candidate))
@@ -286,13 +286,15 @@ def main() -> int:
     overlay.mousePressEvent(FakeMouse(QPointF(100, 80)))
     overlay.mouseReleaseEvent(FakeMouse(QPointF(100, 80)))
     app.processEvents()
-    check("默认流程：单击悬停窗口直接发出 edit（进入独立截图工具栏）",
-          len(captured) == 1 and captured[0][1] == "edit"
-          and captured[0][0].width() == candidate.width()
-          and captured[0][0].height() == candidate.height()
-          and not overlay.isVisible() and overlay.last_region == candidate
-          and overlay._background is None,
-          str([(p.width(), p.height(), a) for p, a in captured]) + f" last={overlay.last_region}")
+    check("默认流程：单击悬停窗口留在浮层、直接进入内联标注（不弹窗 / 不出图）",
+          len(captured) == 0 and overlay.isVisible() and overlay.is_editing
+          and overlay._selection == candidate
+          and overlay._canvas is not None and overlay._toolbar is not None
+          and overlay._canvas.geometry() == candidate
+          and overlay._toolbar.parent() is overlay and overlay._background is not None,
+          f"caps={len(captured)} editing={overlay.is_editing} sel={overlay._selection}")
+    overlay._cancel()
+    app.processEvents()
     overlay.deleteLater()
 
     fake = FakePicker()
@@ -304,12 +306,14 @@ def main() -> int:
     overlay.mouseReleaseEvent(FakeMouse(QPointF(300, 180)))
     app.processEvents()
     expected_drag = QRect(QPoint(100, 80), QPoint(300, 180)).normalized()
-    check("默认流程：拖动超过阈值仍是自由框选并直接进入 edit",
-          len(captured) == 1 and captured[0][1] == "edit"
-          and captured[0][0].width() == expected_drag.width()
-          and captured[0][0].height() == expected_drag.height()
-          and not overlay.isVisible() and overlay.last_region == expected_drag,
-          str([(p.width(), p.height(), a) for p, a in captured]) + f" last={overlay.last_region}")
+    check("默认流程：拖动超过阈值是自由框选，松手直接进入内联标注",
+          len(captured) == 0 and overlay.isVisible() and overlay.is_editing
+          and overlay._selection == expected_drag
+          and overlay._canvas is not None and overlay._canvas.geometry() == expected_drag
+          and overlay._background is not None and overlay._background_dpr == 1.0,
+          f"caps={len(captured)} editing={overlay.is_editing} sel={overlay._selection}")
+    overlay._cancel()
+    app.processEvents()
     overlay.deleteLater()
 
     fake = FakePicker()
@@ -321,11 +325,14 @@ def main() -> int:
           not captured and overlay.isVisible() and not overlay._selection.isValid())
     overlay.keyPressEvent(FakeKey(Qt.Key_A, Qt.ControlModifier))
     app.processEvents()
-    check("默认流程：Ctrl+A 全屏直接发出 edit",
-          len(captured) == 1 and captured[0][1] == "edit"
-          and captured[0][0].width() == 400 and captured[0][0].height() == 200
-          and overlay.last_region == QRect(0, 0, 400, 200),
-          str([(p.width(), p.height(), a) for p, a in captured]))
+    check("默认流程：Ctrl+A 全屏留在浮层直接内联标注（不弹窗 / 不出图）",
+          len(captured) == 0 and overlay.isVisible() and overlay.is_editing
+          and overlay._selection == QRect(0, 0, 400, 200)
+          and overlay._canvas is not None and overlay._canvas.geometry() == QRect(0, 0, 400, 200)
+          and overlay._toolbar is not None,
+          f"caps={len(captured)} editing={overlay.is_editing} sel={overlay._selection}")
+    overlay._cancel()
+    app.processEvents()
     overlay.deleteLater()
 
     app.processEvents()

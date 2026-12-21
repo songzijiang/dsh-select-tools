@@ -255,10 +255,16 @@ class _InlineText(QLineEdit):
     cancelled = Signal()
 
     def keyPressEvent(self, event):  # noqa: N802
-        if event.key() == Qt.Key_Escape:
+        key = event.key()
+        if key == Qt.Key_Escape:
             self.cancelled.emit()
+            event.accept()
             return
         super().keyPressEvent(event)
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            # QLineEdit 回车会发 returnPressed（→ 提交文字并把焦点还给画布），但事件
+            # 不能再冒泡到浮层：否则刚提交完文字，同一个回车又被浮层当成「复制并关闭」。
+            event.accept()
 
 
 class AnnotationCanvas(QWidget):
@@ -268,10 +274,14 @@ class AnnotationCanvas(QWidget):
     #: 在画布上双击（非文字/序号工具、没有拖出形状）→ 等同复制并关闭。
     copy_requested = Signal()
 
-    def __init__(self, doc: AnnotationDocument, scale: float, parent=None):
+    def __init__(self, doc: AnnotationDocument, scale: float, parent=None, *, fit_geometry: bool = False):
         super().__init__(parent)
         self.doc = doc
         self.scale = max(0.01, float(scale))
+        #: True = 由调用方（截图浮层）把画布几何贴到逻辑选区上，不再锁死成
+        #: doc.base × scale；高 DPI 下选区逻辑宽高乘 DPR 后取整会有 ±1px 误差，
+        #: 固定尺寸会让选框内画面与选框外底图错开一像素。
+        self.fit_geometry = bool(fit_geometry)
         self.tool = "rect"
         self.color = DEFAULT_COLOR
         self.width_value = DEFAULT_WIDTH
@@ -281,21 +291,32 @@ class AnnotationCanvas(QWidget):
         self._press_widget: QPointF | None = None
         self._text_edit: _InlineText | None = None
         self._text_meta: dict | None = None
-        self.setFixedSize(
-            max(1, int(round(doc.base.width() * self.scale))),
-            max(1, int(round(doc.base.height() * self.scale))),
-        )
+        natural_w = max(1, int(round(doc.base.width() * self.scale)))
+        natural_h = max(1, int(round(doc.base.height() * self.scale)))
+        if self.fit_geometry:
+            self.resize(natural_w, natural_h)
+        else:
+            self.setFixedSize(natural_w, natural_h)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.CrossCursor)
 
     # ------------------------------------------------------------- 坐标
+    def _sx(self) -> float:
+        """控件像素 → 底图像素的横向比例（与纵向独立，贴合任意逻辑选区）。"""
+        return self.width() / max(1, self.doc.base.width())
+
+    def _sy(self) -> float:
+        return self.height() / max(1, self.doc.base.height())
+
     def _to_image(self, position: QPointF) -> QPointF:
         width = max(1, self.doc.base.width())
         height = max(1, self.doc.base.height())
+        sx = width / max(1, self.width())
+        sy = height / max(1, self.height())
         return QPointF(
-            min(max(position.x() / self.scale, 0.0), float(width - 1)),
-            min(max(position.y() / self.scale, 0.0), float(height - 1)),
+            min(max(position.x() * sx, 0.0), float(width - 1)),
+            min(max(position.y() * sy, 0.0), float(height - 1)),
         )
 
     # ------------------------------------------------------------- 工具
@@ -308,9 +329,37 @@ class AnnotationCanvas(QWidget):
 
     def set_color(self, color: str) -> None:
         self.color = str(color or DEFAULT_COLOR)
+        meta = self._text_meta
+        edit = self._text_edit
+        if edit is not None and meta is not None:
+            # 正在输入文字时改色：改的是这条文字的样式，不是抢焦点把半截文字提交掉。
+            meta["color"] = self.color
+            edit.setStyleSheet(self._text_edit_style(self.color))
 
     def set_width(self, width: int) -> None:
         self.width_value = max(1, min(24, int(width)))
+        meta = self._text_meta
+        edit = self._text_edit
+        if edit is not None and meta is not None:
+            # 线宽也决定文字字号（16 + 线宽 × 3）：同步到正在输入的文字上。
+            size = max(16, int(round(16 + self.width_value * 3)))
+            meta["width"] = self.width_value
+            meta["size"] = size
+            font = edit.font()
+            font.setPixelSize(max(10, int(round(size * self._sy()))))
+            edit.setFont(font)
+            self._resize_text_edit()
+
+    @staticmethod
+    def _text_edit_style(color: str) -> str:
+        return (
+            "QLineEdit {"
+            " background: rgba(18, 20, 28, 225);"
+            f" color: {color};"
+            f" border: 1px dashed {styles.ACCENT}; border-radius: 3px; padding: 1px 3px;"
+            f" selection-background-color: {styles.ACCENT};"
+            "}"
+        )
 
     # ------------------------------------------------------------- 绘制
     def paintEvent(self, event):  # noqa: N802
@@ -324,7 +373,7 @@ class AnnotationCanvas(QWidget):
                 self._paint_mosaic_preview(painter, draft)
             elif draft.get("type") not in ("step_pending",):
                 painter.save()
-                painter.scale(self.scale, self.scale)
+                painter.scale(self._sx(), self._sy())
                 _draw_op(painter, draft)
                 painter.restore()
         painter.end()
@@ -342,16 +391,17 @@ class AnnotationCanvas(QWidget):
             Qt.SmoothTransformation,
         )
         blocky = small.scaled(rect.width(), rect.height(), Qt.IgnoreAspectRatio, Qt.FastTransformation)
-        target = QRectF(
-            rect.x() * self.scale, rect.y() * self.scale,
-            rect.width() * self.scale, rect.height() * self.scale,
-        )
+        sx = self._sx()
+        sy = self._sy()
+        target = QRectF(rect.x() * sx, rect.y() * sy, rect.width() * sx, rect.height() * sy)
         painter.drawImage(target, blocky)
 
     # ------------------------------------------------------------- 鼠标
     def mousePressEvent(self, event):  # noqa: N802
         if event.button() == Qt.RightButton:
             self._draft = None
+            if self._text_edit is not None:
+                self._cancel_text()
             self.update()
             return
         if event.button() != Qt.LeftButton:
@@ -486,25 +536,23 @@ class AnnotationCanvas(QWidget):
         }
         edit = _InlineText(self)
         color = QColor(self.color)
-        edit.setStyleSheet(
-            "QLineEdit {"
-            " background: rgba(18, 20, 28, 225);"
-            f" color: {self.color};"
-            f" border: 1px dashed {styles.ACCENT}; border-radius: 3px; padding: 1px 3px;"
-            f" selection-background-color: {styles.ACCENT};"
-            "}"
-        )
+        edit.setStyleSheet(self._text_edit_style(self.color))
         font = QFont("Microsoft YaHei UI")
         font.setBold(True)
-        font.setPixelSize(max(10, int(round(size * self.scale))))
+        sx = self._sx()
+        sy = self._sy()
+        font.setPixelSize(max(10, int(round(size * sy))))
         edit.setFont(font)
         edit.setPlaceholderText("输入文字，Enter 确认")
-        edit_x = int(round(image_pos.x() * self.scale))
-        edit_y = int(round(image_pos.y() * self.scale))
+        edit_x = int(round(image_pos.x() * sx))
+        edit_y = int(round(image_pos.y() * sy))
+        # 输入框始终留在画布内：在选区右缘 / 下缘点文字时不能把输入框裁到一半。
+        edit_y = max(0, min(edit_y, max(0, self.height() - 32)))
         available = self.width() - edit_x - 4
         if available < 120:
             edit_x = max(0, self.width() - 184)
             available = self.width() - edit_x - 2
+        edit_x = max(0, min(edit_x, max(0, self.width() - 80)))
         edit.move(edit_x, edit_y)
         edit.setFixedWidth(max(80, min(180, available)))
         edit.textChanged.connect(self._resize_text_edit)

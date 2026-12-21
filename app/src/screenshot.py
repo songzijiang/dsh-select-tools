@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""截图选区浮层：冻结屏幕、拖拽选区、选区操作按钮。"""
+"""截图选区浮层：冻结屏幕、拖拽 / 识别选区，选完直接在内联画布上标注。
+
+0.9.1 起不再弹出独立的截图编辑窗口：两行工具栏与标注画布都是本浮层的子控件。
+旧的自绘选区操作条（auto_edit=False）只保留给旧回归 / 预览。
+"""
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
@@ -11,16 +15,21 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from . import styles
 from .components import apply_shadow  # noqa: F401  (统一引入，便于后续扩展)
+from .screenshot_editor import AnnotationCanvas, AnnotationDocument, DEFAULT_COLOR, DEFAULT_WIDTH
+from .screenshot_toolbar import ScreenshotInlineToolbar
 from .utils import logger
 from .window_picker import window_rect_under_cursor
 
 HINT_TEXT = "拖动框选 · Esc 取消 · 双击复制 · Ctrl+C 复制 · Ctrl+A 全屏 · C 复制光标色值"
 EDIT_HINT_TEXT = "拖动框选 · 单击选中窗口 · Ctrl+A 全屏 · Esc 取消 · C 复制色值"
 WINDOW_HINT_TEXT = "单击选中该窗口并编辑 · 拖动自由框选 · Esc 取消 · C 复制色值"
+INLINE_EDIT_HINT_TEXT = "选区上直接标注 · Enter / Ctrl+C 复制 · Esc 取消"
+#: 内联「录制 GIF」：先让浮层真正从 DWM 合成里消失再开始抓帧，避免录进遮罩 / 工具栏。
+GIF_EDIT_DELAY_MS = 80
 
 #: 截图操作条上的动作 -> 划词工具栏的动作名（取品牌色与文字色用）。
 #: 两者共用一套品牌色（styles.BRAND）与文字色（styles.action_text_color），
@@ -72,8 +81,8 @@ class ScreenshotOverlay(QWidget):
 
     def __init__(self, parent=None, *, window_picker=None, auto_edit: bool = True):
         super().__init__(parent)
-        # 默认（0.9.0 起）：选好区域就直接交到独立截图编辑器（自带工具栏），
-        # auto_edit=False 保留旧的"选区内联操作条"路径，只用于旧回归/预览渲染。
+        # 默认（0.9.1 起）：选好区域后在**同一块冻结浮层**里直接标注（类 Snipaste），
+        # 不再弹出独立编辑窗口；auto_edit=False 保留旧的自绘操作条路径，仅用于旧回归。
         self._auto_edit = bool(auto_edit)
         #: 最近一次框选在屏幕上的全局逻辑矩形（浮层释放底图后仍可读，给贴图原位置用）。
         self.last_region = QRect()
@@ -118,11 +127,35 @@ class ScreenshotOverlay(QWidget):
         #: 鼠标按下时记住的悬停窗口；没拖开就抬起 = 单击选中整个窗口。
         self._press_window_rect = QRect()
         self._window_picker = window_picker or window_rect_under_cursor
+        #: 0.9.1：选出来的区域就是一个内嵌的标注画布（子控件），不另开窗口。
+        self._editing = False
+        self._finishing = False
+        self._doc: AnnotationDocument | None = None
+        self._canvas: AnnotationCanvas | None = None
+        self._toolbar: ScreenshotInlineToolbar | None = None
+        #: 内联「录制 GIF」：具名单次定时器，重新截图 / 取消时能停掉，不会 80ms 后串场。
+        self._pending_gif_region = QRect()
+        self._gif_timer = QTimer(self)
+        self._gif_timer.setSingleShot(True)
+        self._gif_timer.timeout.connect(self._emit_pending_gif)
+
+    @property
+    def is_editing(self) -> bool:
+        """当前是否已选好区域、在冻结浮层上直接标注（未弹出任何新窗口）。"""
+        return self._editing
+
+    def cancel(self) -> None:
+        """公开的取消入口（app 在编辑态再按 F1 时用）。"""
+        self._cancel()
 
     # ------------------------------------------------------------------ 启动
     def begin(self) -> bool:
         from PySide6.QtGui import QCursor
 
+        self._exit_edit()
+        self._finishing = False
+        self._gif_timer.stop()
+        self._pending_gif_region = QRect()
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         if screen is None:
             return False
@@ -182,7 +215,9 @@ class ScreenshotOverlay(QWidget):
         dim = QColor(8, 10, 16, 150)
         if selection.isValid() and selection.width() > 0 and selection.height() > 0:
             self._paint_focus_region(painter, selection)
-            if not self._drag_started:
+            if self._editing:
+                self._draw_edit_frame(painter, selection)
+            if not self._drag_started and not self._editing:
                 self._draw_buttons(painter, selection)
         elif (not self._selection.isValid() and self._hover_window_rect.isValid()
               and self._hover_window_rect.width() > 0):
@@ -214,6 +249,14 @@ class ScreenshotOverlay(QWidget):
         painter.drawRect(region.adjusted(0, 0, -1, -1))
         self._draw_corners(painter, region)
         self._draw_size_label(painter, region)
+
+    def _draw_edit_frame(self, painter: QPainter, region: QRect) -> None:
+        """编辑态：画布子控件盖住选区内部，边框与四角外扩 1px 才看得见。"""
+        frame = region.adjusted(-1, -1, 1, 1)
+        painter.setPen(QPen(QColor(styles.ACCENT), 1.6))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(frame.adjusted(0, 0, -1, -1))
+        self._draw_corners(painter, frame)
 
     def _current_selection(self) -> QRect:
         if self._selecting and self._drag_started:
@@ -416,6 +459,8 @@ class ScreenshotOverlay(QWidget):
         metrics = painter.fontMetrics()
         if not selection.isValid() and self._hover_window_rect.isValid():
             hint_text = WINDOW_HINT_TEXT
+        elif self._editing:
+            hint_text = INLINE_EDIT_HINT_TEXT
         elif self._auto_edit:
             hint_text = EDIT_HINT_TEXT
         else:
@@ -535,6 +580,18 @@ class ScreenshotOverlay(QWidget):
                 self._cancel()
             return
         position = event.position().toPoint()
+        if self._editing:
+            # 编辑态：选区内/工具栏上的鼠标由子控件（AnnotationCanvas / Toolbar）接收；
+            # 落在选区外的按下只“挂起重新框选”，没真正拖开就抬手不销毁已有标注。
+            if not self._selection.contains(position):
+                self._selecting = True
+                self._drag_started = False
+                self._pending_double_copy = False
+                self._origin = position
+                self._current = position
+                self._press_in_selection = False
+                self._press_window_rect = QRect()
+            return
         # 点在上一步生成的操作按钮上：**记下来，但按下不执行、也不重新开始框选**。
         # 动作必须在鼠标**抬起**时才做（见 mouseReleaseEvent）：按下就执行的话，浮层会在
         # 用户还按着键时就隐藏，而全局鼠标钩子随后回报的那次抬起会被上层判成
@@ -584,6 +641,8 @@ class ScreenshotOverlay(QWidget):
                 # 拖开了：这才算重新框选，原选区和操作条一起让位给新的橡皮筋。
                 self._drag_started = True
                 self._pending_double_copy = False
+                if self._editing:
+                    self._exit_edit()
                 self._selection = QRect()
                 self._buttons = []
                 self._card_rect = QRect()
@@ -644,6 +703,15 @@ class ScreenshotOverlay(QWidget):
         self._selecting = False
         self._drag_started = False
         self._pending_double_copy = False
+        if self._editing and not was_dragging:
+            # 编辑态在选区外单击（没拖开）：保留当前选区、工具栏和已画的标注。
+            self._current = release_position
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+            return
+        if self._editing and was_dragging:
+            # 极端输入源没发 mouseMove：抬手时才发现拖开了，先退出旧编辑再重新框选。
+            self._exit_edit()
         if not was_dragging:
             # 没拖开：双击的第二下抬手 → 复制；普通单击则按点是否在原选区内
             # 决定保留还是放弃选区。画面全程保持原选区，不会闪 1×1。
@@ -658,7 +726,7 @@ class ScreenshotOverlay(QWidget):
                         self._selection = selection
                         self._hover_window_rect = QRect()
                         self._hover_window_hwnd = 0
-                        self._finish("edit")
+                        self._enter_edit()
                         return
                 self._selection = QRect()
                 self._buttons = []
@@ -706,7 +774,7 @@ class ScreenshotOverlay(QWidget):
         self._hover_window_hwnd = 0
         if self._selection.isValid():
             if self._auto_edit:
-                self._finish("edit")
+                self._enter_edit()
                 return
         else:
             self._refresh_hover_window()
@@ -743,15 +811,49 @@ class ScreenshotOverlay(QWidget):
 
     def keyPressEvent(self, event):  # noqa: N802
         key = event.key()
+        modifiers = event.modifiers()
+        if self._editing and self._canvas is not None:
+            # 内联文字输入框聚焦时，编辑键（Enter / Esc / Ctrl+C / Ctrl+Z）先归它；
+            # 只有它没消费、冒泡上来的键才由浮层处理。
+            edit = self._canvas._text_edit
+            if edit is not None and QApplication.focusWidget() is edit:
+                super().keyPressEvent(event)
+                return
+            if key == Qt.Key_Z and modifiers & Qt.ControlModifier:
+                if modifiers & Qt.ShiftModifier:
+                    self._canvas.redo()
+                else:
+                    self._canvas.undo()
+                self._canvas.setFocus()
+                return
+            if key == Qt.Key_Y and modifiers & Qt.ControlModifier:
+                self._canvas.redo()
+                self._canvas.setFocus()
+                return
+            if key == Qt.Key_C and modifiers & Qt.ControlModifier:
+                self._finish("copy")
+                return
+            if key == Qt.Key_S and modifiers & Qt.ControlModifier:
+                self._finish("save")
+                return
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self._finish("copy")
+                return
+            if key == Qt.Key_Escape:
+                self._cancel()
+                return
+            # 编辑态下 Ctrl+A / C 等不再触发“重新选区 / 取色”，避免误操作丢标注。
+            super().keyPressEvent(event)
+            return
         if key == Qt.Key_Escape:
             self._cancel()
         elif key in (Qt.Key_Return, Qt.Key_Enter):
             if self._selection.isValid():
                 self._finish("translate")
-        elif key == Qt.Key_C and event.modifiers() & Qt.ControlModifier:
+        elif key == Qt.Key_C and modifiers & Qt.ControlModifier:
             if self._selection.isValid():
                 self._finish("copy")
-        elif key == Qt.Key_A and event.modifiers() & Qt.ControlModifier:
+        elif key == Qt.Key_A and modifiers & Qt.ControlModifier:
             # 全屏选区：不用拖，Ctrl+A 后直接点操作条或双击/ Ctrl+C。
             self._selection = QRect(self.rect())
             self._buttons = []
@@ -766,11 +868,11 @@ class ScreenshotOverlay(QWidget):
             self._hover_window_hwnd = 0
             self._press_window_rect = QRect()
             if self._auto_edit:
-                self._finish("edit")
+                self._enter_edit()
                 return
             self.setCursor(Qt.CrossCursor)
             self.update()
-        elif key == Qt.Key_C and not event.modifiers():
+        elif key == Qt.Key_C and not modifiers:
             self._copy_cursor_color()
         else:
             super().keyPressEvent(event)
@@ -791,6 +893,15 @@ class ScreenshotOverlay(QWidget):
         return cropped
 
     def _finish(self, action: str) -> None:
+        if self._finishing:
+            return
+        if action == "cancel":
+            self._cancel()
+            return
+        if self._editing:
+            self._finish_editing(action)
+            return
+        # ---- 旧的内联操作条路径（auto_edit=False，保留给旧回归 / 预览） ----
         if action == "gif":
             if not self._selection.isValid():
                 self._cancel()
@@ -813,7 +924,230 @@ class ScreenshotOverlay(QWidget):
         self._release_background()
         self.captured.emit(pixmap, action)
 
+    # ------------------------------------------------------- 内联标注（0.9.1）
+    def _enter_edit(self) -> bool:
+        """选好区域后留在同一块冻结浮层里直接标注，不再打开独立编辑窗口。"""
+        if self._editing:
+            return True
+        pixmap = self._crop()
+        if pixmap is None or pixmap.isNull() or not self._selection.isValid():
+            return False
+        doc = canvas = toolbar = None
+        try:
+            doc = AnnotationDocument(pixmap.toImage())
+            scale = self._selection.width() / max(1, doc.base.width())
+            canvas = AnnotationCanvas(doc, scale, self, fit_geometry=True)
+            canvas.setGeometry(self._selection)
+            canvas.copy_requested.connect(lambda: self._finish("copy"))
+            canvas.changed.connect(self._on_annotation_changed)
+            toolbar = ScreenshotInlineToolbar(self)
+            toolbar.action_triggered.connect(self._on_inline_action)
+            toolbar.tool_selected.connect(self._on_inline_tool)
+            toolbar.color_selected.connect(self._on_inline_color)
+            toolbar.width_changed.connect(self._on_inline_width)
+            toolbar.undo_requested.connect(self._on_inline_undo)
+            toolbar.redo_requested.connect(self._on_inline_redo)
+        except Exception:
+            logger.exception("进入内联标注失败")
+            for widget in (canvas, toolbar):
+                if widget is not None:
+                    widget.hide()
+                    widget.setParent(None)
+                    widget.deleteLater()
+            return False
+
+        # 进入编辑态前清掉选区阶段（悬停 / 旧操作条）的所有命中状态，防止串场。
+        self._buttons = []
+        self._card_rect = QRect()
+        self._pressed_button = None
+        self._hover_button = -1
+        self._hover_window_rect = QRect()
+        self._hover_window_hwnd = 0
+        self._press_window_rect = QRect()
+        self._selecting = False
+        self._drag_started = False
+        self._pending_double_copy = False
+        self._press_in_selection = False
+        self._color_badge = ""
+
+        self._doc = doc
+        self._canvas = canvas
+        self._toolbar = toolbar
+        self._editing = True
+        self._finishing = False
+        toolbar.select_tool(canvas.tool)
+        toolbar.select_color(DEFAULT_COLOR, emit=False)
+        toolbar.set_width(DEFAULT_WIDTH)
+        toolbar.set_history(bool(doc.ops), bool(doc.redo_stack))
+        self._place_toolbar()
+        canvas.show()
+        toolbar.show()
+        toolbar.raise_()
+        self.setCursor(Qt.ArrowCursor)
+        canvas.setFocus()
+        self.update()
+        logger.info(
+            "进入内联截图标注：%dx%d，选区=%s",
+            doc.base.width(), doc.base.height(), self._selection,
+        )
+        return True
+
+    def _exit_edit(self) -> None:
+        """销毁内联画布与工具栏（幂等）。不在这里动 _selection，重框时由调用方清。"""
+        canvas, toolbar = self._canvas, self._toolbar
+        self._canvas = None
+        self._toolbar = None
+        self._doc = None
+        self._editing = False
+        if canvas is not None:
+            try:
+                canvas.cancel_text()
+            except Exception:
+                logger.debug("清理内联文字输入框失败", exc_info=True)
+            canvas.hide()
+            canvas.setParent(None)
+            canvas.deleteLater()
+        if toolbar is not None:
+            toolbar.hide()
+            toolbar.setParent(None)
+            toolbar.deleteLater()
+        self._card_rect = QRect()
+        self._buttons = []
+        self._pressed_button = None
+        self._hover_button = -1
+        self.setCursor(Qt.CrossCursor)
+
+    def _place_toolbar(self) -> None:
+        """贴着选区放两行工具栏：下方 → 上方 → 屏幕内；始终落在当前屏幕可用区内。"""
+        toolbar = self._toolbar
+        if toolbar is None or not self._selection.isValid():
+            return
+        screen = (
+            QGuiApplication.screenAt(self.mapToGlobal(self._selection.center()))
+            or QGuiApplication.primaryScreen()
+        )
+        avail = QRect(self.rect())
+        if screen is not None:
+            candidate = screen.availableGeometry().translated(-self.geometry().topLeft())
+            clipped = candidate.intersected(self.rect())
+            if clipped.isValid() and not clipped.isEmpty():
+                avail = clipped
+        pad = 8
+        size = toolbar.fit_width(max(240, avail.width() - pad * 2))
+        width, height = size.width(), size.height()
+        selection = self._selection
+        x = selection.left()
+        y = selection.bottom() + 1 + pad
+        min_x = avail.left() + pad
+        max_x = max(min_x, avail.right() + 1 - pad - width)
+        x = max(min_x, min(x, max_x))
+        min_y = avail.top() + pad
+        max_y = max(min_y, avail.bottom() + 1 - pad - height)
+        if y > max_y:
+            above = selection.top() - pad - height
+            if above >= min_y:
+                y = above
+            else:
+                # 上下都放不下（全屏 / 近全屏）：贴选区底部内侧，工具栏在画布之上。
+                y = max(min_y, min(max_y, selection.bottom() + 1 - pad - height))
+        y = max(min_y, min(y, max_y))
+        toolbar.setGeometry(int(x), int(y), int(width), int(height))
+        self._card_rect = QRect(toolbar.geometry())
+        toolbar.raise_()
+
+    def _on_annotation_changed(self) -> None:
+        if self._toolbar is not None and self._doc is not None:
+            self._toolbar.set_history(bool(self._doc.ops), bool(self._doc.redo_stack))
+
+    def _on_inline_action(self, action: str) -> None:
+        if action == "cancel":
+            self._cancel()
+            return
+        self._finish(action)
+
+    def _on_inline_tool(self, tool: str) -> None:
+        if self._canvas is None:
+            return
+        self._canvas.set_tool(tool)
+        if self._toolbar is not None:
+            self._toolbar.select_tool(tool)
+        self._canvas.setFocus()
+
+    def _on_inline_color(self, color: str) -> None:
+        if self._canvas is None:
+            return
+        self._canvas.set_color(color)
+        # 文字输入框正在输入时不能抢焦点（会触发 editingFinished 用旧样式提交半截文字）。
+        if self._canvas._text_edit is None:
+            self._canvas.setFocus()
+
+    def _on_inline_width(self, width: int) -> None:
+        if self._canvas is None:
+            return
+        self._canvas.set_width(width)
+        if self._canvas._text_edit is None:
+            self._canvas.setFocus()
+
+    def _on_inline_undo(self) -> None:
+        if self._canvas is None:
+            return
+        self._canvas.undo()
+        self._canvas.setFocus()
+
+    def _on_inline_redo(self) -> None:
+        if self._canvas is None:
+            return
+        self._canvas.redo()
+        self._canvas.setFocus()
+
+    def _finish_editing(self, action: str) -> None:
+        if self._canvas is None or self._doc is None:
+            self._cancel()
+            return
+        self._finishing = True
+        if action == "gif":
+            # GIF 不合成标注图：不花 4K 全屏下几十 MB 的内存，也不用提交文字框。
+            if not self._selection.isValid():
+                self._finishing = False
+                self._cancel()
+                return
+            region = QRect(self._selection).translated(self.geometry().topLeft())
+            self.last_region = region
+            self.hide()
+            self._release_background()
+            logger.info("开始录制 GIF 区域 %sx%s", region.width(), region.height())
+            self._pending_gif_region = QRect(region)
+            self._gif_timer.start(GIF_EDIT_DELAY_MS)
+            return
+        try:
+            self._canvas.commit_text()
+            pixmap = QPixmap.fromImage(self._doc.result())
+        except Exception:
+            logger.exception("合成截图标注失败")
+            self._finishing = False
+            self._cancel()
+            return
+        if pixmap.isNull() or not self._selection.isValid():
+            self._finishing = False
+            self._cancel()
+            return
+        region = QRect(self._selection).translated(self.geometry().topLeft())
+        self.last_region = region
+        self.hide()
+        self._release_background()
+        logger.info("截图完成 %sx%s -> %s", pixmap.width(), pixmap.height(), action)
+        self.captured.emit(pixmap, action)
+
+    def _emit_pending_gif(self) -> None:
+        region = self._pending_gif_region
+        self._pending_gif_region = QRect()
+        if not region.isValid() or self.isVisible():
+            return
+        self.gif_requested.emit(region)
+
     def _cancel(self) -> None:
+        self._gif_timer.stop()
+        self._pending_gif_region = QRect()
         self.hide()
         self._release_background()
         self.cancelled.emit()
@@ -821,6 +1155,7 @@ class ScreenshotOverlay(QWidget):
     def _release_background(self) -> None:
         """收尾必须放掉整屏底图：2560x1440 约 14MB、4K@200% 约 132MB，
         而且它是整屏冻结画面（可能含密码等敏感内容），没有任何复用价值。"""
+        self._exit_edit()
         self._background = None
         self._selection = QRect()
         self._buttons = []
@@ -836,3 +1171,4 @@ class ScreenshotOverlay(QWidget):
         self._hover_window_rect = QRect()
         self._hover_window_hwnd = 0
         self._press_window_rect = QRect()
+        self._finishing = False

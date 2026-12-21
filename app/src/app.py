@@ -244,6 +244,11 @@ class SelectionToolsApp(QObject):
         # 划词笔记的窗口内预览（2026-11-23：不再用系统默认程序打开）
         self.notes_window = NotesWindow(self.cfg)
         self.overlay = ScreenshotOverlay()
+        # 起截图的统一单次定时器：重复按 F1 只保留最后一次，避免两次 _begin_overlay
+        # 先后执行、第二次把第一次刚画出来的暗遮罩截进新底图。
+        self._begin_overlay_timer = QTimer(self)
+        self._begin_overlay_timer.setSingleShot(True)
+        self._begin_overlay_timer.timeout.connect(self._begin_overlay)
         self.toast = Toast()
         # 截图标注编辑器（同一时间只有一个，按需新建）
         self._editor: ScreenshotEditor | None = None
@@ -1333,6 +1338,12 @@ class SelectionToolsApp(QObject):
         press_point = physical_to_logical(press_x, press_y)
         # 新的一次点选意味着用户已经离开上一次的浮窗：先收起，再按需重新弹出。
         self._dismiss_floating(anchor, physical=(x, y))
+        if (self.overlay.isVisible() or time.time() < self._ignore_dismiss_until
+                or point_on_own_window(x, y)):
+            # 截图浮层（选窗 / 内联标注）开着、刚截完图的 0.4s 免疫窗内、或指针下的
+            # 窗口本来就是自己（混合 DPI 下逻辑矩形可能判错，物理坐标更可靠）：
+            # 都不是划词手势，别去弹划词工具栏。
+            return
         if not self.cfg.get("toolbar_enabled", True):
             return
         if not dragged and not double:
@@ -1515,6 +1526,15 @@ class SelectionToolsApp(QObject):
     # ------------------------------------------------------------------ 截图
     def start_screenshot(self) -> None:
         if self.overlay.isVisible():
+            if not self.overlay.is_editing:
+                return
+            # 0.9.1：内联标注不弹窗，编辑态按 F1 仍要有反应 —— 取消这次标注（未保存的
+            # 作废），等旧浮层从 DWM 合成里消失后再重新抓屏，避免把旧遮罩录进新底图。
+            logger.info("重新截图：取消当前内联标注")
+            self.overlay.cancel()
+            self.toolbar.hide_toolbar()
+            self.panel.hide()
+            self._begin_overlay_timer.start(120)
             return
         if self.gif_recorder.state != "idle":
             logger.info("正在录制/编码 GIF，忽略这次截图请求")
@@ -1541,9 +1561,17 @@ class SelectionToolsApp(QObject):
                 logger.debug("关闭旧截图编辑器失败", exc_info=True)
         self.toolbar.hide_toolbar()
         self.panel.hide()
-        QTimer.singleShot(120, self._begin_overlay)
+        self._begin_overlay_timer.start(120)
 
     def _begin_overlay(self) -> None:
+        # 延迟到点时再复核一次状态：可能已经被再次按 F1 重新计时、或用户打开了模态框 /
+        # 开始了 GIF 录制；此时绝不能在一个已经可见的遮罩上再抓一次屏。
+        if self._quitting or self.overlay.isVisible():
+            return
+        if self.gif_recorder.state != "idle":
+            return
+        if getattr(self, "_dialog_open", False) or QApplication.activeModalWidget() is not None:
+            return
         self.settings_window.hide()
         self.records_window.hide()
         self.hub_window.hide()
@@ -1579,6 +1607,7 @@ class SelectionToolsApp(QObject):
             else QRect()
         )
         if action == "edit":
+            # 0.9.0 及以前的独立编辑窗口路径，仅兼容旧调用；生产流程已改走浮层内联标注。
             self.open_screenshot_editor(pixmap, region)
             return
         if action == "pin":
@@ -1620,7 +1649,7 @@ class SelectionToolsApp(QObject):
 
     # ------------------------------------------------------------------ 标注 / 贴图 / GIF
     def open_screenshot_editor(self, pixmap, capture_region=None) -> None:
-        """打开独立的截图编辑器（自带截图专用工具栏，不再使用划词工具栏）。"""
+        """旧版独立截图编辑器入口（0.9.1 起生产流程不再调用，仅保留兼容旧测试）。"""
         keep_region = (
             QRect(capture_region)
             if capture_region is not None and QRect(capture_region).isValid()
