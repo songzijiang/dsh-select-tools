@@ -1,28 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="DSH Select Tools & Daily Hub">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" role="img" aria-label="Select tools, calendar, todos and favorites">
   <defs>
-    <linearGradient id="dst-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#3b82f6"/>
-      <stop offset="55%" stop-color="#4d6bfe"/>
-      <stop offset="100%" stop-color="#3730a3"/>
-    </linearGradient>
-    <linearGradient id="dst-card" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
-      <stop offset="100%" stop-color="#e0e7ff" stop-opacity="0.9"/>
-    </linearGradient>
-    <linearGradient id="dst-orb" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#2563eb"/>
+    <linearGradient id="dst-frame" x1="4" y1="4" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38BDF8"/>
+      <stop offset="1" stop-color="#4F6BFF"/>
     </linearGradient>
   </defs>
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#dst-bg)"/>
-  <rect x="7.5" y="7.5" width="113" height="113" rx="26.5" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.5"/>
-  <!-- 日程与待办玻璃卡片 -->
-  <rect x="20" y="28" width="66" height="60" rx="13" fill="url(#dst-card)"/>
-  <path d="M20 45h66" stroke="#c7d2fe" stroke-width="2.5"/>
-  <path d="M36 21v12M70 21v12" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round"/>
-  <rect x="30" y="54" width="22" height="6" rx="3" fill="#4d6bfe" fill-opacity="0.85"/>
-  <rect x="30" y="66" width="34" height="6" rx="3" fill="#6366f1" fill-opacity="0.45"/>
-  <!-- 右下角桌面悬浮球 + 划词闪耀星 -->
-  <circle cx="88" cy="86" r="24" fill="url(#dst-orb)" stroke="#ffffff" stroke-width="4.5"/>
-  <path d="M88 73l2.9 7.8L98.5 84l-7.6 3.1L88 95l-2.9-7.9L77.5 84l7.6-3.2L88 73z" fill="#ffffff"/>
+  <path d="M5.5 15V9.5Q5.5 5.5 9.5 5.5H15" fill="none" stroke="url(#dst-frame)" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M30.5 21V26.5Q30.5 30.5 26.5 30.5H21" fill="none" stroke="url(#dst-frame)" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="10" y="12.2" width="16" height="4.6" rx="2.3" fill="#F97316"/>
+  <rect x="10" y="19.2" width="11.5" height="4.6" rx="2.3" fill="#3B82F6"/>
 </svg>

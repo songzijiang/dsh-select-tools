@@ -145,6 +145,28 @@ QLineEdit {{
     background: {p['FIELD']};
     border: 1px solid {p['FIELD_BORDER']};
 }}
+/* 纸感卡片里的滚动条（桌面小组件的待办列表）：暖褐色细条，不用全局冷灰。 */
+QScrollBar:vertical {{
+    background: transparent;
+    width: 8px;
+    margin: 2px 0;
+}}
+QScrollBar::handle:vertical {{
+    background: {rgba(p['TEXT_FAINT'], 0.30)};
+    border-radius: 3px;
+    min-height: 24px;
+    margin: 0 1px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: {rgba(p['ACCENT'], 0.65)};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0;
+    background: transparent;
+}}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: transparent;
+}}
 """
 
 

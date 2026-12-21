@@ -104,6 +104,9 @@ DEFAULTS: dict = {
     "desk_widget_enabled": True,
     "desk_widget_pos": "",
     "desk_widget_tab": "todo",
+    #: 用户拖底部抓手动设定的窗口总高度（含阴影留白，逻辑像素）；0 = 随内容自动。
+    #: 双击抓手恢复自动高度时写回 0。窗口高度仍会按当前屏幕可用区夹取。
+    "desk_widget_height": 0,
     #: 总在最前（右键菜单「总在最前」）。与下一条的「图钉」是两件事。
     "desk_widget_pinned": True,
     #: 贴边收起（QQ 风格，2026-12-14 用户要求）：拖到屏幕左 / 右 / 上边缘松手就收起成一条细边，

@@ -17,7 +17,7 @@ from . import styles
 from .components import apply_shadow  # noqa: F401  (统一引入，便于后续扩展)
 from .utils import logger
 
-HINT_TEXT = "拖动鼠标框选要翻译的区域 · Esc 取消 · 松开后点选操作 · Ctrl+C 复制截图"
+HINT_TEXT = "拖动鼠标框选要翻译的区域 · Esc 取消 · 松开后点选操作 · 双击选区复制 · Ctrl+C 复制截图"
 
 #: 截图操作条上的动作 -> 划词工具栏的动作名（取品牌色与文字色用）。
 #: 两者共用一套品牌色（styles.BRAND）与文字色（styles.action_text_color），
@@ -48,6 +48,10 @@ CARD_PAD_Y = 3
 CHIP_HEIGHT = 28
 CHIP_RADIUS = 8
 CHIP_GAP = 2
+#: 按下后移动超过这个距离（逻辑像素）才算「重新框选」。没拖开前保持原选区与
+#: 操作条的画面不动 —— 否则单击选区（双击的第一下）会闪一帧 1×1 的选区，
+#: 还会把原选区清掉，第二下就没有东西可复制。
+DRAG_THRESHOLD = 6
 
 
 class ScreenshotOverlay(QWidget):
@@ -73,6 +77,14 @@ class ScreenshotOverlay(QWidget):
         self._origin = QPoint()
         self._current = QPoint()
         self._selecting = False
+        #: 左键按下后是否真的拖开了（超过 DRAG_THRESHOLD）。没拖开前原选区、
+        #: 操作条、卡片矩形都保持原样。
+        self._drag_started = False
+        #: 这次按下是否落在当前选区内（没拖开的单击抬起时据此保留 / 放弃选区）。
+        self._press_in_selection = False
+        #: 在选区内双击了：等随后的鼠标抬起再执行「复制图片」（与操作条按钮一样，
+        #: 不在按下时隐藏浮层，免得那次抬起穿透到底下的窗口）。
+        self._pending_double_copy = False
         self._selection = QRect()
         self._buttons: list[tuple[QRect, str, str]] = []
         self._hover_button = -1
@@ -106,6 +118,11 @@ class ScreenshotOverlay(QWidget):
         self._buttons = []
         self._card_rect = QRect()
         self._selecting = False
+        self._drag_started = False
+        self._press_in_selection = False
+        self._pending_double_copy = False
+        self._pressed_button = None
+        self._hover_button = -1
         self.showFullScreen()
         self.raise_()
         self.activateWindow()
@@ -140,7 +157,7 @@ class ScreenshotOverlay(QWidget):
             painter.drawRect(selection.adjusted(0, 0, -1, -1))
             self._draw_corners(painter, selection)
             self._draw_size_label(painter, selection)
-            if not self._selecting:
+            if not self._drag_started:
                 self._draw_buttons(painter, selection)
         else:
             painter.fillRect(rect, dim)
@@ -150,7 +167,7 @@ class ScreenshotOverlay(QWidget):
         painter.end()
 
     def _current_selection(self) -> QRect:
-        if self._selecting:
+        if self._selecting and self._drag_started:
             return QRect(self._origin, self._current).normalized()
         return self._selection
 
@@ -340,7 +357,9 @@ class ScreenshotOverlay(QWidget):
         # 用户还按着键时就隐藏，而全局鼠标钩子随后回报的那次抬起会被上层判成
         # "点在浮窗外面"，把同一手势刚弹出的结果面板连请求一起关掉
         # （表现为"点了截图翻译，什么都没弹出来"）。
-        if not self._selecting and self._selection.isValid() and self._buttons:
+        # 判据用 _card_rect（与 _buttons 同一次 paintEvent 生成、随选区变化同步清空），
+        # 这样 _buttons 暂时为空时卡片留白也不会被当成重新框选。
+        if not self._selecting and self._selection.isValid() and self._card_rect.isValid():
             for index, (box, _label, action) in enumerate(self._buttons):
                 if box.contains(position):
                     self._pressed_button = (action, QRect(box))
@@ -354,14 +373,33 @@ class ScreenshotOverlay(QWidget):
                 self._pressed_button = None
                 return
         self._selecting = True
+        self._drag_started = False
+        self._pending_double_copy = False
         self._origin = position
         self._current = position
-        self._buttons = []
+        self._press_in_selection = (
+            self._selection.isValid() and self._selection.contains(position)
+        )
+        # 按下时**不**清选区/操作条/卡片：等鼠标真的拖过 DRAG_THRESHOLD 再清
+        # （见 mouseMoveEvent）。否则单击选区的瞬间画面会闪成 1×1 选区、操作条
+        # 闪没，而且双击的第一下就把原选区丢了，第二下无从复制。
         self.update()
 
     def mouseMoveEvent(self, event):  # noqa: N802
         position = event.position().toPoint()
         self._current = position
+        if self._selecting and not self._drag_started:
+            dx = abs(position.x() - self._origin.x())
+            dy = abs(position.y() - self._origin.y())
+            if max(dx, dy) >= DRAG_THRESHOLD:
+                # 拖开了：这才算重新框选，原选区和操作条一起让位给新的橡皮筋。
+                self._drag_started = True
+                self._pending_double_copy = False
+                self._selection = QRect()
+                self._buttons = []
+                self._card_rect = QRect()
+                self._hover_button = -1
+                self.setCursor(Qt.CrossCursor)
         if not self._selecting and self._buttons:
             hovered = -1
             for index, (box, _label, _action) in enumerate(self._buttons):
@@ -396,15 +434,73 @@ class ScreenshotOverlay(QWidget):
             return
         if not self._selecting:
             return
+        release_position = event.position().toPoint()
+        moved = max(
+            abs(release_position.x() - self._origin.x()),
+            abs(release_position.y() - self._origin.y()),
+        )
+        # 极端输入源（触屏 / 远程桌面跳帧）可能没有中间的 mouseMoveEvent：
+        # 抬手坐标已经拖开也算重新框选，不能当单击把这次选择丢掉。
+        was_dragging = self._drag_started or moved >= DRAG_THRESHOLD
+        pending_copy = self._pending_double_copy
         self._selecting = False
-        selection = QRect(self._origin, event.position().toPoint()).normalized()
-        if selection.width() < 6 or selection.height() < 6:
+        self._drag_started = False
+        self._pending_double_copy = False
+        if not was_dragging:
+            # 没拖开：双击的第二下抬手 → 复制；普通单击则按点是否在原选区内
+            # 决定保留还是放弃选区。画面全程保持原选区，不会闪 1×1。
+            if pending_copy and self._selection.isValid():
+                self._press_in_selection = False
+                self._hover_button = -1
+                self._finish("copy")
+                return
+            if not self._press_in_selection:
+                self._selection = QRect()
+                self._buttons = []
+                self._card_rect = QRect()
+            self._press_in_selection = False
+            self._hover_button = -1
+            self.update()
+            return
+        # 真的拖出了新选区（拖开时已清掉原选区和操作条）
+        selection = QRect(self._origin, release_position).normalized()
+        if selection.width() < DRAG_THRESHOLD or selection.height() < DRAG_THRESHOLD:
             self._selection = QRect()
-            self._buttons = []
         else:
             self._selection = selection
+        self._buttons = []
+        self._card_rect = QRect()
+        self._press_in_selection = False
         self._hover_button = -1
         self.update()
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        """双击选区 = 「复制图片」并关掉浮层（等第二下的抬起再执行）。
+
+        Qt 的双击序列是 press → release → MouseButtonDblClick → release。第一下
+        是普通 press/release：没拖开就保留原选区，画面也不闪（见 mousePressEvent /
+        mouseMoveEvent）。这里确认双击点还在选区内、且没落在操作条上，然后只挂起
+        _pending_double_copy，等 mouseReleaseEvent 里再走和「复制图片」按钮完全
+        相同的 _finish("copy")（裁剪 → 隐藏浮层 → 写剪贴板 → "已复制截图"提示）。
+        选区外的双击仍按原逻辑重新框选，不复制旧图。
+        """
+        position = event.position().toPoint()
+        if event.button() == Qt.LeftButton:
+            on_bar = self._card_rect.contains(position) or any(
+                box.contains(position) for box, _label, _action in self._buttons
+            )
+            if not on_bar and self._selection.isValid() and self._selection.contains(position):
+                self._selecting = True
+                self._drag_started = False
+                self._pending_double_copy = True
+                self._press_in_selection = True
+                self._origin = position
+                self._current = position
+                self.update()
+                return
+        # 不在选区内（或点在操作条上、或不是左键）：与 QWidget 的默认实现一样，
+        # 把这次按下交给 mousePressEvent —— 从双击点重新开始框选 / 右键取消。
+        self.mousePressEvent(event)
 
     def keyPressEvent(self, event):  # noqa: N802
         key = event.key()
@@ -458,4 +554,8 @@ class ScreenshotOverlay(QWidget):
         self._buttons = []
         self._card_rect = QRect()
         self._selecting = False
+        self._drag_started = False
+        self._press_in_selection = False
+        self._pending_double_copy = False
         self._pressed_button = None
+        self._hover_button = -1

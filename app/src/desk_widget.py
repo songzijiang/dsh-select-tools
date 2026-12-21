@@ -28,7 +28,9 @@ from datetime import datetime, timedelta
 
 from PySide6.QtCore import (
     QAbstractAnimation,
+    QCoreApplication,
     QEasingCurve,
+    QEvent,
     QObject,
     QPoint,
     QPointF,
@@ -62,6 +64,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QScrollArea,
+    QScrollBar,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -76,7 +80,15 @@ from .utils import clamp_rect, logger, screen_available_rect
 CARD_WIDTH = 300
 #: 每段最多显示几条：小组件是"扫一眼"，不是清单页
 MAX_EVENTS = 4
-MAX_TODOS = 7
+#: 待办列表的最大可见行数（不是渲染上限）：超出的行照样渲染，在列表内部滚动查看
+TODO_VISIBLE_ROWS = 7
+#: 手动拖高 / 拖矮后，待办列表最少还露出几行；再小由这个下限顶住（其余区块不压缩）
+TODO_MIN_VISIBLE_ROWS = 1
+#: 窗口总高度（含四周阴影留白，逻辑像素）的下限，以及拿不到屏幕信息时的兜底上限
+MIN_WIDGET_HEIGHT = 120
+MAX_WIDGET_HEIGHT = 2000
+#: 按住底部抓手累计移动这么多像素才算改高（手抖不算）
+HEIGHT_RESIZE_THRESHOLD = 2
 #: 收藏单独一页了，可以多列几条
 MAX_FAVORITES = 8
 #: 待办 / 收藏 合成两页（2026-12-01 用户要求：三块堆在一起太长）
@@ -411,6 +423,146 @@ class _Section(QWidget):
         if self.isVisible():
             widget.show()
         return widget
+
+
+class _TodoScrollSection(QScrollArea):
+    """待办列表：不超过 TODO_VISIBLE_ROWS 行时贴合内容，超出这部分高度后内部滚动。
+
+    行全部渲染，不再截断成「还有 N 条」。对外接口与 :class:`_Section` 一致
+    （``rows`` / ``clear`` / ``add`` / ``remove``），调用方与既有测试不用改访问方式。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setFocusPolicy(Qt.NoFocus)
+        # 纸感卡片底是 PaperCard 自绘的纹理：滚动区、viewport、内容层都得透明，
+        # 否则会在一片羊皮纸上露出一块冷色矩形。
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.viewport().setAutoFillBackground(False)
+        self.viewport().setAttribute(Qt.WA_TranslucentBackground, True)
+        self._inner = _Section("", self)
+        self._inner.setStyleSheet("background: transparent;")
+        self.setWidget(self._inner)
+        self.rows = self._inner.rows
+        self.head = None
+        self._restore_scroll: int | None = None
+        self._syncing_height = False
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
+
+    # ---- 与 _Section 对外同接口 ------------------------------------------
+    def restyle_head(self) -> None:
+        return None
+
+    def clear(self) -> None:
+        # 清空内容时滚动范围归零，Qt 会把 value 打回 0；记下来等新行铺好再恢复。
+        # 已经有一份待恢复的值（例如页签隐藏期间又重建了一次）就别覆盖它。
+        if self._restore_scroll is None:
+            self._restore_scroll = int(self.verticalScrollBar().value())
+        self._inner.clear()
+
+    def remove(self, widget: QWidget) -> None:
+        self._inner.remove(widget)
+
+    def add(self, widget: QWidget) -> QWidget:
+        return self._inner.add(widget)
+
+    # ---- 高度 / 滚动 ------------------------------------------------------
+    def _row_widgets(self) -> list[QWidget]:
+        return [w for w in (self.rows.itemAt(i).widget() for i in range(self.rows.count()))
+                if w is not None]
+
+    def metrics(self) -> tuple[int, int, int]:
+        """量一遍内层行：(全部内容高度, 默认上限行高, 最小可见行高)。
+
+        由 ``sync_height`` 与 ``DeskWidget._fit_height`` 共用：手动改高时拿「默认上限」
+        与「全部内容」当可伸缩区间。必须先 activate 内层布局，行高才是新内容的值。
+        """
+        lay = self._inner.layout()
+        if lay is not None:
+            lay.invalidate()
+            lay.activate()
+        rows = self._row_widgets()
+        spacing = max(0, int(self.rows.spacing()))
+        heights = [max(0, w.sizeHint().height()) for w in rows]
+
+        def span(count: int) -> int:
+            part = heights[:max(0, count)]
+            return sum(part) + spacing * max(0, len(part) - 1)
+
+        return span(len(heights)), span(TODO_VISIBLE_ROWS), span(TODO_MIN_VISIBLE_ROWS)
+
+    def sync_height(self, target_height: int | None = None) -> None:
+        """按内容定高，再恢复重建前的滚动位置。
+
+        ``target_height=None``：自动模式，贴合内容并封顶前 TODO_VISIBLE_ROWS 行；
+        传入像素值：手动改高时列表吃掉 / 让出的高度，夹在「至少
+        TODO_MIN_VISIBLE_ROWS 行」与「全部内容」之间，超出部分由窗口留白吸收。
+        必须先 activate 内层布局，行高才是新内容的值；QScrollArea 的滚动条显隐 /
+        viewport 宽度要等一次 LayoutRequest 才更新，这里同步送完，紧随其后的整窗
+        重画才会按最终宽度画。
+        """
+        self._syncing_height = True
+        try:
+            content, cap, floor = self.metrics()
+            if target_height is None:
+                target = min(content, cap) if content > 0 else 0
+            else:
+                target = max(floor, min(content, int(target_height)))
+            if self.minimumHeight() != target or self.maximumHeight() != target:
+                self.setFixedHeight(target)
+            # 高度没变也要送：9→7 行时封顶高度一样，但 QScrollArea 要等它自己队列里的
+            # LayoutRequest 才会收回滚动条 / 把 viewport 宽度还回来；不送就会残留一帧。
+            # 只派发给自己的控件，不冲刷整个应用的布局请求。
+            for receiver in (self._inner, self.viewport(), self):
+                QCoreApplication.sendPostedEvents(receiver, QEvent.LayoutRequest)
+            bar = self.verticalScrollBar()
+            # 页签隐藏时 QScrollArea 的滚动范围可能还是旧值：等切回来真正可见了再恢复。
+            if self._restore_scroll is not None and self.isVisible():
+                value = max(0, min(int(self._restore_scroll), bar.maximum()))
+                self._restore_scroll = None
+                if value != bar.value():
+                    bar.setValue(value)
+            elif bar.value() > bar.maximum():
+                bar.setValue(bar.maximum())
+        finally:
+            self._syncing_height = False
+
+    def restore_scroll(self, value: int) -> None:
+        """把滚动条放回原来的值（夹进当前范围），并消费待恢复的滚动位置。
+
+        ``_fit_height`` 为了量出「自动高度」会先把列表撑回默认上限、再缩到手动高度；
+        中间那次 ``setFixedHeight`` 会让 Qt 把 bar.value() 夹小（滚到底部时最明显）。
+        两次量完后再用这里恢复，手动高度下刷新 / 重排才不会跳回上面。
+        """
+        self._restore_scroll = None
+        bar = self.verticalScrollBar()
+        target = max(0, min(int(value), bar.maximum()))
+        if bar.value() == target:
+            return
+        self._syncing_height = True
+        try:
+            bar.setValue(target)
+        finally:
+            self._syncing_height = False
+
+    def ensure_visible(self, widget: QWidget) -> None:
+        """大肥鱼「挑」到哪条就把它滚进可视区，高亮才有意义。"""
+        if widget is not None:
+            self.ensureWidgetVisible(widget, 0, 4)
+
+    def _on_scroll_changed(self, _value: int) -> None:
+        if self._syncing_height:
+            return
+        # 半透明分层窗口上 QScrollArea 默认的局部像素搬移会留残影（见
+        # DeskWidget._repaint 的说明）：滚完主动整窗同步重画一遍。
+        repaint = getattr(self.window(), "_repaint", None)
+        if callable(repaint) and self.isVisible():
+            repaint()
 
 
 class _Rule(QFrame):
@@ -833,6 +985,112 @@ class _DropOverlay(QWidget):
         painter.setFont(font)
         painter.drawText(banner, int(Qt.AlignCenter), "松手让大肥鱼住进小组件～")
         painter.end()
+
+
+class _ResizeGrip(QWidget):
+    """卡片底边中央的纵向改高抓手。
+
+    它叠在卡片底部的布局留白里（不占布局高度），是窗口里唯一响应改高的控件：
+    按住上下拖 → 调 DeskWidget 的手动高度；双击 → 恢复随内容自动。其它空白处
+    仍归 WindowDragMixin 搬窗口，所以这里必须自己 accept 鼠标事件。
+    """
+
+    WIDTH = 48
+    HEIGHT = 12
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self.setCursor(Qt.SizeVerCursor)
+        self.setToolTip("上下拖动调整小组件高度；双击恢复自动高度")
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._hover = False
+        self._active = False
+        self._moved = False
+        self.setVisible(True)
+
+    # ------------------------------------------------------------ 外观
+    def enterEvent(self, event):  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):  # noqa: N802
+        palette = styles.paper()
+        hot = bool(self._hover or self._active)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        if hot:
+            halo = QColor(palette["ACCENT"])
+            halo.setAlphaF(0.22 if self._active else 0.12)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(halo)
+            painter.drawRoundedRect(
+                QRectF((self.width() - 36.0) / 2.0, (self.height() - 10.0) / 2.0, 36.0, 10.0),
+                5.0, 5.0)
+        if self._active:
+            ink = QColor(palette["ACCENT"])
+        else:
+            ink = QColor(palette["TEXT_DIM"] if self._hover else palette["TEXT_FAINT"])
+        ink.setAlphaF(0.92 if hot else 0.55)
+        bar_w = 26.0 if hot else 22.0
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(ink)
+        painter.drawRoundedRect(
+            QRectF((self.width() - bar_w) / 2.0, (self.height() - 3.0) / 2.0, bar_w, 3.0),
+            1.5, 1.5)
+        painter.end()
+
+    # ------------------------------------------------------------ 鼠标
+    def _window_call(self, name: str, *args):
+        window = self.window()
+        method = getattr(window, name, None)
+        return method(*args) if callable(method) else None
+
+    def mousePressEvent(self, event):  # noqa: N802
+        if event.button() == Qt.LeftButton and self._window_call(
+                "_begin_height_resize", event.globalPosition().y()):
+            self._active = True
+            self._moved = False
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        if self._active and (event.buttons() & Qt.LeftButton):
+            if self._window_call("_drag_height_to", event.globalPosition().y()):
+                self._moved = True
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        if self._active and event.button() == Qt.LeftButton:
+            self._active = False
+            moved = self._moved
+            self._moved = False
+            self.update()
+            self._window_call("_finish_height_resize", bool(moved))
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            # 第一次单击已经走完 begin→finish（没有位移）；双击这一下直接复位自动高度。
+            self._active = False
+            self._moved = False
+            self.update()
+            self._window_call("_reset_height_override")
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
 
 class _NestSpeechBox(QWidget):
@@ -2112,6 +2370,14 @@ class DeskWidget(FloatingWindow):
         self._dock_slide_pix = None
         #: 图钉：钉住 = 永不贴边收起。与「总在最前」(`desk_widget_pinned`) 是两件事
         self._dock_pinned = bool(self.cfg.get("desk_widget_dock_pinned", False))
+        #: ---- 纵向改高（底部抓手）----
+        #: 用户设定的窗口总高度（含四周阴影留白）；0 = 随内容自动（原来的行为）。
+        self._height_override = self._read_saved_height()
+        #: 拖高起点：(起始窗口高度, 按下的全局 Y, 起始卡片顶边)；None = 没在拖
+        self._height_drag_start: tuple[int, int, int, int] | None = None
+        self._height_drag_moved = False
+        #: 改高过程中贴边锚点改为保持「卡片顶边不动」（见 resizeEvent）
+        self._resize_dock_top: int | None = None
         #: 外部"现在别收回"的判定回调（鲸鱼娘对话面板开着时由 app 注入）
         self._hold_provider = None
         self._data: dict | None = None
@@ -2271,7 +2537,8 @@ class DeskWidget(FloatingWindow):
         root.addLayout(self._tab_row)
         root.addSpacing(4)
 
-        self.todo_section = _Section("", self.card)
+        self.todo_section = _TodoScrollSection(self.card)
+        self.todo_section.setObjectName("TodoScroll")
         root.addWidget(self.todo_section)
 
         # -------- 新建待办：只在「待办」页出现（2026-12-01 用户要求：小组件里也能加，
@@ -2316,6 +2583,9 @@ class DeskWidget(FloatingWindow):
         self._drop_overlay = _DropOverlay(self.card)
         #: 收起态贴在屏幕边缘的那条小抓手（叠在卡片贴边的一侧）
         self._dock_grip = _DockGrip(self.card)
+        #: 底边中央的纵向改高抓手（叠在底部留白里，不占布局高度）
+        self._resize_grip = _ResizeGrip(self.card)
+        self._place_resize_grip()
         self.setMouseTracking(True)
         self.card.setMouseTracking(True)
         self._refresh_pin_button()
@@ -2393,6 +2663,7 @@ class DeskWidget(FloatingWindow):
         pool = dated if dated else rows
         chosen = pool[self._pick_cursor % len(pool)]
         self._pick_cursor += 1
+        self.todo_section.ensure_visible(chosen)
         chosen.flash_highlight(4500)
         title = chosen.title.full_text()
         if self._whale_resident:
@@ -2426,6 +2697,7 @@ class DeskWidget(FloatingWindow):
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
+        self._place_resize_grip()
         if hasattr(self, "_drop_overlay") and self._drop_overlay.isVisible():
             self._drop_overlay.setGeometry(self.card.rect())
         # 内容高度变了（多一条待办、鲸鱼娘入住/离开）：贴边锚点跟着重算，
@@ -2434,6 +2706,12 @@ class DeskWidget(FloatingWindow):
         if getattr(self, "_drag_offset", None) is not None:
             return
         if getattr(self, "_dock_side", "") and not getattr(self, "_dock_moving", False):
+            if (self._dock_side in ("left", "right")
+                    and getattr(self, "_resize_dock_top", None) is not None):
+                # 按住底部抓手改高：保持卡片顶边不动（抓手才留在光标下），左右贴边的
+                # 纵向中心锚点跟着新高度平移。拖动结束后锚点就落在新的中心上。
+                # 用 .5 精度：奇数高度时向下取整会让卡片顶边逐步往上漂 1px。
+                self._dock_cy = int(self._resize_dock_top) + self.card.height() / 2.0
             self._reanchor_dock()
 
     def mousePressEvent(self, event):  # noqa: N802
@@ -2492,6 +2770,16 @@ class DeskWidget(FloatingWindow):
             self.whale_nest.set_active_rendering(False)
             super().hideEvent(event)
             return
+        if self._height_drag_start is not None:
+            # 拖动中被隐藏（例如点了关闭小组件）：按当前有效高度落定并清掉拖动状态。
+            # 否则 _dock_hold_active 会一直是 True，之后贴边收起再也不触发。
+            self._finish_height_resize(
+                bool(self._height_drag_moved or getattr(self._resize_grip, "_moved", False)))
+        grip = getattr(self, "_resize_grip", None)
+        if grip is not None and grip._active:
+            grip._active = False
+            grip._moved = False
+            grip.update()
         if self._pos_timer.isActive():
             self._pos_timer.stop()
             self.save_position()
@@ -2534,10 +2822,19 @@ class DeskWidget(FloatingWindow):
         self.adjustSize()
         saved = str(self.cfg.get("desk_widget_pos", "") or "").strip()
         if saved and self._restore(saved):
+            # adjustSize() 按 sizeHint 来，会把手动高度压回自动；先按保存的位置落位，
+            # 再按实际所在那块屏补回手动高度（多屏高度夹取才用对屏），然后按新高度
+            # 重新夹一次位置，保证整窗留在屏内。
+            if self._height_override > 0:
+                self._fit_height()
+                self.move(clamp_rect(self.frameGeometry(), self.frameGeometry().center()))
             self.show()
             self.raise_()
             self._restore_dock()
             return
+        # 没有记忆位置：默认贴主屏右沿，先把手动高度补回来再算位置。
+        if self._height_override > 0:
+            self._fit_height()
         # 默认贴**主屏**右沿（不用鼠标所在的屏：常驻组件的位置不该跟着鼠标跑到副屏），
         # 纵向避开标题栏与浏览器标签栏那一圈。
         screen = QGuiApplication.primaryScreen()
@@ -2559,6 +2856,26 @@ class DeskWidget(FloatingWindow):
         except Exception:
             logger.debug("桌面小组件位置记忆不可用（%s）", saved, exc_info=True)
             return False
+
+    def _drag_point_is_interactive(self, point: QPoint) -> bool:
+        """待办滚动区里只有滚动条 / 复选框自己吃鼠标，行与空白处按住仍能拖窗口。
+
+        基类把 QAbstractScrollArea 整个算成交互控件（滚动条拖动、选字要留着），
+        但待办区盖住了卡片的大半；若整块都不能拖，用户就只能攥着顶部标题栏搬卡片了。
+        事件冒泡本身没问题（行 / 标签 / viewport 都忽略左键按压），这里只修按下时的判定。
+        """
+        child = self.childAt(point)
+        under_todo = False
+        while child is not None and child is not self:
+            if child is self.todo_section:
+                under_todo = True
+                break
+            if isinstance(child, (QCheckBox, QScrollBar, _ResizeGrip)):
+                return True
+            child = child.parentWidget()
+        if under_todo:
+            return False
+        return super()._drag_point_is_interactive(point)
 
     def _on_window_dragged(self) -> None:  # 由 WindowDragMixin 调用
         # 拖动中不重新吸附、也不收回：用户正把卡片往别处搬，抢位置会粘手。
@@ -3128,6 +3445,12 @@ class DeskWidget(FloatingWindow):
         """这些时候不许抽走卡片：菜单/弹层开着、在待办输入框打字、鲸鱼娘对话面板开着。"""
         if self._dock_hold > 0:
             return True
+        # 正在按住底部抓手改高 / 鼠标还被 Qt 捕获在抓手上：中途把卡片收走就断了拖动。
+        if self._height_drag_start is not None:
+            return True
+        grip = getattr(self, "_resize_grip", None)
+        if grip is not None and grip._active:
+            return True
         # 鲸鱼娘小窝的右键菜单是球那边弹的（没走本窗口的 _dock_hold），
         # 菜单挂着时卡片一收，菜单就悬在半空了
         if QApplication.activePopupWidget() is not None:
@@ -3159,7 +3482,8 @@ class DeskWidget(FloatingWindow):
             return
         if not self._avail_is_live():
             point = QPoint(self._dock_avail.left() + 2,
-                           self._dock_cy if self._dock_side != "top" else self._dock_avail.top() + 2)
+                           int(round(self._dock_cy)) if self._dock_side != "top"
+                           else self._dock_avail.top() + 2)
             self._dock_avail = screen_available_rect(point)
             if self._dock_avail.isNull():
                 logger.debug("贴边收起：找不到可用屏幕，退出吸附")
@@ -3179,10 +3503,11 @@ class DeskWidget(FloatingWindow):
                 else self._dock_avail.center().x()
         else:
             height = card.height()
-            lo = self._dock_avail.top() + height // 2
-            hi = self._dock_avail.bottom() + 1 - height + height // 2
-            self._dock_cy = int(min(max(self._dock_cy, lo), hi)) if lo <= hi \
-                else self._dock_avail.center().y()
+            lo = self._dock_avail.top() + height / 2.0
+            hi = self._dock_avail.bottom() + 1 - height + height / 2.0
+            # 不取整：拖高时锚点可能是半像素（奇数高度），取整会让卡片顶边逐帧漂 1px。
+            self._dock_cy = min(max(self._dock_cy, lo), hi) if lo <= hi \
+                else float(self._dock_avail.center().y())
         self._apply_dock_frame()
 
     def _on_screen_layout_changed(self, *_args) -> None:
@@ -3369,7 +3694,8 @@ class DeskWidget(FloatingWindow):
         favorites = data.get("favorites") or {}
         return (
             todo.get("file"), todo.get("exists"), todo.get("open"), todo.get("done"),
-            tuple(str(t.get("text") or "") for t in (todo.get("tasks") or [])[:60]),
+            tuple((str(t.get("text") or ""), bool(t.get("done")))
+                  for t in (todo.get("tasks") or [])),
             len(events.get("events") or []),
             tuple((str(e.get("start") or ""), str(e.get("summary") or ""))
                   for e in (events.get("events") or [])[:40]),
@@ -3394,33 +3720,208 @@ class DeskWidget(FloatingWindow):
             if date_changed:
                 self.repaint(self.date_label.geometry().translated(offset).adjusted(-2, -2, 2, 2))
 
+    # ------------------------------------------------------------ 纵向改高
+    @staticmethod
+    def _parse_height(value) -> int:
+        """配置里的高度：只认正整数逻辑像素；坏值 / 0 都按「自动」处理。"""
+        try:
+            height = int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+        if height <= 0:
+            return 0
+        return min(height, MAX_WIDGET_HEIGHT)
+
+    def _read_saved_height(self) -> int:
+        return self._parse_height(self.cfg.get("desk_widget_height", 0))
+
+    def _available_screen_rect(self) -> QRect:
+        """当前所在的可用屏幕区：贴边时用吸附时记住的那块屏（收起后主窗可能在屏外）。"""
+        if self._dock_side in DOCK_SIDES and not self._dock_avail.isNull():
+            return self._dock_avail
+        return screen_available_rect(self.card_frame_rect().center())
+
+    def _screen_height_limit(self) -> int:
+        """手动高度的屏幕上限：整张卡片要能落在一块屏的可用区内（上下各留 8px）。"""
+        avail = self._available_screen_rect()
+        if avail.isNull() or avail.height() <= 0:
+            return MAX_WIDGET_HEIGHT
+        return max(MIN_WIDGET_HEIGHT, min(MAX_WIDGET_HEIGHT, int(avail.height()) - 16))
+
+    def _max_widget_height(self) -> int:
+        """一次拖高最多能到多高。
+
+        贴边：上限就是屏幕上限（纵向由贴边几何夹在可用区内）；
+        自由摆放：拖动时顶边不动，底边（含阴影）不越过可用区下沿留 8px。
+        """
+        limit = self._screen_height_limit()
+        if not self._dock_side:
+            avail = self._available_screen_rect()
+            if not avail.isNull():
+                room = avail.bottom() - 8 - self.frameGeometry().y() + 1
+                limit = min(limit, int(room))
+        return max(MIN_WIDGET_HEIGHT, limit)
+
+    def _place_resize_grip(self) -> None:
+        """把抓手摆在卡片底边中央的留白里（body 底部 14px，不盖输入框 / 行）。"""
+        grip = getattr(self, "_resize_grip", None)
+        card = getattr(self, "card", None)
+        if grip is None or card is None:
+            return
+        x = max(0, (card.width() - grip.width()) // 2)
+        y = max(0, card.height() - grip.height() - 2)
+        if grip.pos() != QPoint(x, y):
+            grip.move(x, y)
+
+    def _begin_height_resize(self, global_y: float) -> bool:
+        """抓手按下：记住起点（窗口高度 / 全局 Y / 卡片顶边），等真的拖出阈值才改高。"""
+        if getattr(self, "_drag_offset", None) is not None:
+            return False
+        if not hasattr(self, "todo_section") or not hasattr(self, "_resize_grip"):
+            return False
+        self._dock_anim.stop()
+        self._dock_hide_timer.stop()
+        if self._dock_side:
+            # 贴边展开动画还没跑完就被按住抓手：先落到展开位再记起点（与细边按下展开
+            # 同一个思路），否则拖高时中段进度还在走滑动快照，抓手会跟不上画面。
+            if self._dock_progress < 0.999:
+                self._dock_progress = 1.0
+                self._dock_target = 1.0
+                self._apply_dock_frame()
+                self._sync_dock_rendering(True)
+        self._height_drag_start = (int(self.height()), float(global_y),
+                                   int(self.card_frame_rect().top()),
+                                   int(self._height_override or 0))
+        self._height_drag_moved = False
+        return True
+
+    def _drag_height_to(self, global_y: float) -> bool:
+        """抓手拖动中：起始高度 + 累计纵向位移；返回这次是否真的改变了高度。"""
+        start = self._height_drag_start
+        if start is None:
+            return False
+        start_height, start_y, start_top, _start_override = start
+        delta = int(round(float(global_y) - start_y))
+        if not self._height_drag_moved and abs(delta) < HEIGHT_RESIZE_THRESHOLD:
+            return False
+        self._height_drag_moved = True
+        before = int(self.height())
+        desired = start_height + delta
+        # 已经贴在屏底 / 被手动挪到屏外时，别因为拖动方向朝下反而先缩一截。
+        drag_limit = max(start_height, self._max_widget_height())
+        desired = max(MIN_WIDGET_HEIGHT, min(drag_limit, int(desired)))
+        self._height_override = int(desired)
+        self._resize_dock_top = start_top
+        try:
+            self._fit_height()
+        finally:
+            self._resize_dock_top = None
+        changed = int(self.height()) != before
+        if changed:
+            self._repaint()
+        return changed
+
+    def _finish_height_resize(self, moved: bool) -> None:
+        """抓手松手：落定手动高度并写配置；没拖出变化就保持原来的自动 / 手动状态。"""
+        start = self._height_drag_start
+        self._height_drag_start = None
+        self._height_drag_moved = False
+        if start is None:
+            return
+        start_height, _start_y, _start_top, start_override = start
+        effective = int(self.height())
+        if not moved:
+            # 只点了一下，或拖动被上下限顶住、高度实际没变：恢复开始时的模式。
+            # （拖动途中 _height_override 会被写成目标像素值，这里必须清回去。）
+            self._height_override = int(start_override)
+            self._fit_height()
+            return
+        if effective == start_height and start_override <= 0:
+            # 自动模式下拖了又回到原高（或被上下限顶住）：继续自动，不留手动覆盖。
+            self._height_override = 0
+            self._fit_height()
+            return
+        self._height_override = effective
+        self._remember_height()
+
+    def _remember_height(self) -> None:
+        try:
+            self.cfg["desk_widget_height"] = int(self._height_override or 0)
+            self.cfg.save()
+        except Exception:
+            logger.debug("保存桌面小组件高度失败", exc_info=True)
+
+    def _reset_height_override(self) -> None:
+        """双击抓手：清掉手动高度，回到随内容自动伸缩。"""
+        self._height_drag_start = None
+        self._height_drag_moved = False
+        self._height_override = 0
+        self._remember_height()
+        self._fit_height()
+        self._repaint()
+
     def _fit_height(self) -> None:
-        """内容高度变了才 resize（避免每次刷新都抖一下）。
+        """重排后把高度定下来。
+
+        自动模式（``_height_override == 0``）：内容高度变了才 resize（避免每次刷新都
+        抖一下）—— 先让待办列表按内容贴合、封顶前 TODO_VISIBLE_ROWS 行，再取布局 hint。
+
+        手动模式：窗口总高度固定为用户拖出来的值（夹在当前屏可用高度内）；其余区块
+        高度不变，待办滚动列表吃掉 / 让出高度：拉大就多露几行直到全部内容（再大由
+        底部留白吸收），拉小可缩到只剩 TODO_MIN_VISIBLE_ROWS 行后内部滚动。收藏页
+        没有可伸缩列表，就只固定总高度（内容少时留白）。
 
         隐藏子控件（如移走鲸鱼娘小窝、切到条目更少的收藏页）的同一帧，Qt 布局的
         sizeHint / minimumSize 缓存尚未刷新；先显式 invalidate + activate 再量，
-        否则窗口高度会卡在旧值缩不回去。
-
-        只失效窗口与 card 的布局还不够：每段列表内部的 box/rows 布局也各自缓存着
-        上一次的行高合计。勾掉一行（``_optimistic_complete`` 把行就地摘掉）后若
-        不先同步 activate 这些内部布局，``sizeHint()`` 读到的仍是旧高度，要等下一轮
-        事件循环才缩，表现成"下面空一截、过一下才跳回去"。
+        否则窗口高度会卡在旧值缩不回去。只失效窗口与 card 的布局还不够：每段列表
+        内部的 box/rows 布局也各自缓存着上一次的行高合计，勾掉一行后若不先同步
+        activate 这些内部布局，``sizeHint()`` 读到的仍是旧高度，要等下一轮事件
+        循环才缩，表现成"下面空一截、过一下才跳回去"。
         """
-        for section in (self.event_section, self.todo_section, self.favorite_section):
+        for section in (self.event_section, self.favorite_section):
             lay = section.layout()
             if lay is not None:
                 lay.invalidate()
                 lay.activate()
+        # 手动高度下 _fit_height 会两次调整待办区固定高度（先回默认上限量基准，再按差值
+        # 伸缩）：中间那一步可能把滚动条值夹小，量完必须恢复成进来时的位置。
+        pending_scroll = self.todo_section._restore_scroll
+        saved_scroll = int(self.todo_section.verticalScrollBar().value()) if pending_scroll is None \
+            else max(0, int(pending_scroll))
+        # 先按默认上限量出「自动高度」：自动模式就是它，手动模式拿它当换算基准。
+        self.todo_section.sync_height()
+        base = self._measure_height()
+        target = base
+        override = int(self._height_override or 0)
+        if override > 0:
+            override = min(override, self._screen_height_limit())
+            target = max(base, override)
+            # 用 isHidden() 而不是 isVisible()：show_widget 里补量时窗口还没 show，
+            # 那时 isVisible() 恒为 False，但待办页签确实是当前页，照样要伸缩。
+            if not self.todo_section.isHidden():
+                content, cap, floor = self.todo_section.metrics()
+                base_todo = min(content, cap) if content > 0 else 0
+                # 窗口高度每多 1px，待办列表就多露 1px；少 1px 它就少露 1px。
+                # 列表高度夹在「最少 N 行」与「全部内容」之间，剩下的由底部留白吸收。
+                want = base_todo + (override - base)
+                want = max(floor, min(content, int(want)))
+                if want != base_todo:
+                    self.todo_section.sync_height(want)
+                    target = max(self._measure_height(), override)
+        if abs(target - self.height()) > 1:
+            self.resize(self.width(), int(target))
+        if self.todo_section.isVisible():
+            self.todo_section.restore_scroll(saved_scroll)
+
+    def _measure_height(self) -> int:
+        """按当前各块尺寸重新激活布局并返回窗口应有的最小内容高度。"""
         for lay in (self.body, self.layout()):
             if lay is not None:
                 lay.invalidate()
                 lay.activate()
         self.card.updateGeometry()
         self.updateGeometry()
-        hint = self.sizeHint()
-        target = max(120, hint.height())
-        if abs(target - self.height()) > 1:
-            self.resize(self.width(), target)
+        return max(MIN_WIDGET_HEIGHT, int(self.sizeHint().height()))
 
     def _repaint(self) -> None:
         """整窗重画一次（卡片底 + 所有行）。
@@ -3592,7 +4093,7 @@ class DeskWidget(FloatingWindow):
                 f"color: {_ink('OK')}; font-size: 12px; background: transparent;")
             section.add(label)
             return
-        for index, task in open_tasks[:MAX_TODOS]:
+        for index, task in open_tasks:
             raw = str(task.get("text") or "")
             body, marks = _split_trailing_dates(raw)
             row = _Row(_plain(body), check=False, font_size=13, trailing=marks, parent=section)
@@ -3600,13 +4101,6 @@ class DeskWidget(FloatingWindow):
             row.task_index = index
             row.toggled.connect(self._on_todo_toggled)
             section.add(row)
-        hidden = len(open_tasks) - MAX_TODOS
-        if hidden > 0:
-            more = QLabel(f"还有 {hidden} 条", section)
-            more.setStyleSheet(
-                f"color: {_ink('TEXT_FAINT')}; font-size: 12px; background: transparent;")
-            more.setContentsMargins(19, 2, 0, 0)
-            section.add(more)
 
     def _render_favorites(self, data: dict | None) -> None:
         section = self.favorite_section
@@ -3679,7 +4173,7 @@ class DeskWidget(FloatingWindow):
             raw = str(getattr(row, "raw_text", "") or row.text or "")
             if raw in texts:
                 texts.remove(raw)
-            self._todo_rendered_key = ("list", tuple(texts), key[2])
+            self._todo_rendered_key = ("list", tuple(texts))
         self._fit_height()
         self._repaint()
 
@@ -3861,8 +4355,7 @@ class DeskWidget(FloatingWindow):
         open_tasks = [str(task.get("text") or "") for task in tasks if not task.get("done")]
         if not open_tasks:
             return ("done",)
-        return ("list", tuple(open_tasks[:MAX_TODOS]),
-                max(0, len(open_tasks) - MAX_TODOS))
+        return ("list", tuple(open_tasks))
 
     @staticmethod
     def _favorite_view_key(favorites: dict | None) -> tuple:
@@ -3911,6 +4404,7 @@ class DeskWidget(FloatingWindow):
         for button in (self.refresh_button, self._close_button, self.pin_button):
             button.set_idle_color(_ink("TEXT_DIM"))
         self._dock_grip.update()
+        self._resize_grip.update()
         # 行里的颜色是写进 QSS 字符串的：换肤后整块重排一次
         if self._data:
             self._render()

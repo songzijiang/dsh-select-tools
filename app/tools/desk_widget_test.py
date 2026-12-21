@@ -3,7 +3,8 @@
 
 覆盖 2026-12-01 用户要求「简约、能常驻的待办/日历/收藏桌面小组件」落地时的几条关键行为：
 
-1. 只列**未完成**待办，超出上限时给出「还有 N 条」；
+1. 只列**未完成**待办；全部渲染在带最大高度的滚动列表里（超过 7 行可滚动，
+   不再截断成「还有 N 条」）；
 2. 勾一条只改文件里那一行（序号含已完成项，与面板同一套；``expect`` 防止错位改错行）；
 3. 写回失败时界面要回滚复选框，不能让人以为改成功了；
 4. 连着勾两条都要生效：写回后的刷新不能被丢弃，列表签名也不能被提前推进；
@@ -12,6 +13,9 @@
 7. 换主题、空数据都不炸；
 8. 贴边收起（QQ 风格）与图钉：卡片轮廓吸附判定、收起只剩一条细边、
    贴边态不把屏外坐标落盘、钉住后不吸附、启动恢复上次的收起形态。
+9. 底部抓手纵向拖动改高（2026-12-17 用户要求）：拉大 / 缩小待办列表、上下限、
+   配置持久化与启动恢复、双击恢复自动高度、手动高度下增删待办 / 切页不变、
+   贴边展开态顶边不动且不会在拖动中被自动收起。
 
 完全离线：``DSH_HOME`` 指到临时目录，``hub.read_events`` 用假数据，不碰真实账号。
 
@@ -151,14 +155,23 @@ def main() -> int:
     rows = [widget.todo_section.rows.itemAt(i).widget()
             for i in range(widget.todo_section.rows.count())]
     task_rows = [w for w in rows if w is not None and getattr(w, "task_index", -1) >= 0]
-    check("只列未完成的待办", len(task_rows) == dw.MAX_TODOS,
+    check("只列未完成的待办（9 条全部渲染，不再截断）", len(task_rows) == 9,
           f"{len(task_rows)} 行 / 文件里未完成 9 条")
     check("已完成条目不出现", all(w.task_index != 1 for w in task_rows))
-    check("超出上限给出「还有 N 条」",
-          any(text_of(w) == "还有 2 条" for w in rows),
-          str([text_of(w) for w in rows if "还有" in text_of(w)]))
+    check("不再出现「还有 N 条」占位",
+          not any("还有" in text_of(w) for w in rows if w is not None),
+          str([text_of(w) for w in rows if w is not None and "还有" in text_of(w)]))
     check("行尾 📅 标记拆到右边，不占标题",
           task_rows[0].title.full_text() == "第一条" and task_rows[0].raw_text.endswith("20:00"))
+    # 滚动区盖住了卡片大半：行与空白处按住仍要能拖窗口，滚动条 / 复选框仍自己吃鼠标。
+    row_pt = task_rows[2].title.mapTo(widget, task_rows[2].title.rect().center())
+    box_pt = task_rows[2]._box.mapTo(widget, task_rows[2]._box.rect().center())
+    bar = widget.todo_section.verticalScrollBar()
+    bar_pt = bar.mapTo(widget, bar.rect().center())
+    check("待办行上仍可拖窗口（滚动区不吞掉按下）",
+          widget._drag_point_is_interactive(row_pt) is False)
+    check("待办复选框仍自己吃鼠标", widget._drag_point_is_interactive(box_pt) is True)
+    check("待办滚动条仍自己吃鼠标", widget._drag_point_is_interactive(bar_pt) is True)
 
     # ---------------------------------------------------------------- 2. 日程
     event_texts = [widget.event_section.rows.itemAt(i).widget().title.full_text()
@@ -175,13 +188,13 @@ def main() -> int:
                for i in range(widget.event_section.rows.count())]))
 
     # ---------------------------------------------------------------- 3. 勾选写回
-    # 界面上只有前 MAX_TODOS 条：最后一条是「第八条」（文件里的 index 7）
+    # 全部未完成待办都在界面上：最后一条是「第十条」（文件里的 index 9）
     target = task_rows[-1]
     widget._on_todo_toggled(target, True)
     widget._write_thread.join(10)                 # 写回在后台线程
     app.processEvents()
     after = TODO_FILE.read_text(encoding="utf-8")
-    expected = TODO_TEXT.replace("- [ ] 第八条", "- [x] 第八条")
+    expected = TODO_TEXT.replace("- [ ] 第十条", "- [x] 第十条")
     check("勾选只改目标行", after == expected, f"index={target.task_index}")
 
     # 2026-12-08 用户截图：「勾掉一条后最下方多出一行」。真因是半透明分层窗口漏刷的残影，
@@ -1153,10 +1166,50 @@ def main() -> int:
           and any("甲" in s for s in hidden_labels), str(hidden_labels[:3]))
     hunit.hide()
 
-    # (b) 超过 MAX_TODOS：乐观摘掉一行后，同步回来必须补位下一行并更新「还有 N 条」
+    # (b) 超过 TODO_VISIBLE_ROWS：全部渲染，列表封顶并在内部滚动（不再截断成「还有 N 条」）
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtTest import QTest
+
     many = build_fresh("\n".join(f"- [ ] 任务{i}" for i in range(1, 10)) + "\n")
-    check("9 条未完成时只显示 MAX_TODOS 行",
-          len(todo_rows(many)) == dw.MAX_TODOS, str(len(todo_rows(many))))
+    app.processEvents()
+    many_section = many.todo_section
+    many_bar = many_section.verticalScrollBar()
+    many_rows = todo_rows(many)
+    check("9 条未完成待办全部渲染（不截断）", len(many_rows) == 9, str(len(many_rows)))
+    check("列表里没有「还有 N 条」占位",
+          not any("还有" in s for s in labels_of(many_section)),
+          str(labels_of(many_section)[-3:]))
+    cap_h = sum(r.sizeHint().height() for r in many_rows[:dw.TODO_VISIBLE_ROWS])
+    check("超过最大可见行数时列表高度封顶",
+          many_section.height() == cap_h
+          and many_section.height() < many_section._inner.sizeHint().height(),
+          f"h={many_section.height()} cap={cap_h} inner={many_section._inner.sizeHint().height()}")
+    check("超过最大高度后可滚动（滚动范围 > 0）",
+          many_bar.maximum() > 0, f"max={many_bar.maximum()}")
+    check("行宽等于 viewport 宽度（滚动条不压字）",
+          bool(many_rows) and all(r.width() == many_section.viewport().width() for r in many_rows),
+          f"rows={[r.width() for r in many_rows][:2]} vp={many_section.viewport().width()}")
+
+    # 滚轮落在待办行标题上（按窗口坐标投递，走 Qt 的真实分发/冒泡路径）：滚动条往下走
+    many_bar.setValue(0)
+    wheel_row = many_rows[2].title
+    wheel_pos = wheel_row.mapTo(many, wheel_row.rect().center())
+    QTest.wheelEvent(many.windowHandle(), QPointF(wheel_pos), QPoint(0, -120), QPoint(0, 0))
+    app.processEvents()
+    after_wheel = many_bar.value()
+    check("待办行上滚滚轮能向下滚动", after_wheel > 0,
+          f"value={after_wheel} max={many_bar.maximum()}")
+
+    # 重建列表（重读 / 刷新）要守住滚动位置，不能每次都弹回顶部
+    many._render()
+    app.processEvents()
+    check("重建列表后滚动位置保留",
+          many_bar.value() == min(after_wheel, many_bar.maximum()),
+          f"{after_wheel} -> {many_bar.value()}")
+
+    # 乐观摘掉一行：行本来就全在列表里，不需要再补位；同步后也不重建、滚动不跳
+    many_bar.setValue(min(40, many_bar.maximum()))
+    before_toggle = many_bar.value()
     many_target = todo_rows(many)[0]
     many_target_index = many_target.task_index
     many._on_todo_toggled(many_target, True)
@@ -1167,13 +1220,74 @@ def main() -> int:
     wait_lists(many)
     many_rows = todo_rows(many)
     many_titles = [r.title.full_text() for r in many_rows]
-    many_labels = labels_of(many.todo_section)
-    check("超过上限时勾掉一条后，下一行补位且「还有」数量更新",
-          len(many_rows) == dw.MAX_TODOS and "任务8" in many_titles
-          and any("还有 1 条" in s for s in many_labels),
-          f"rows={len(many_rows)} last={many_titles[-2:]} "
-          f"more={[s for s in many_labels if '还有' in s]}")
+    check("勾掉一条后立刻少一行（其余行不再补位移动）",
+          len(many_rows) == 8 and "任务1" not in many_titles,
+          f"rows={len(many_rows)} titles={many_titles[:2]}")
+    check("勾选同步后滚动位置被钳制在合法范围内、不弹回顶部",
+          many_bar.value() == min(before_toggle, many_bar.maximum()),
+          f"{before_toggle} -> {many_bar.value()} max={many_bar.maximum()}")
     many.hide()
+
+    # ≤7 条时列表贴合内容高度、不出现滚动条，也不留白
+    few = build_fresh("- [ ] 甲\n- [ ] 乙\n")
+    app.processEvents()
+    few_rows = todo_rows(few)
+    check("不超过最大可见行数时不出现滚动条并贴合内容",
+          few.todo_section.verticalScrollBar().maximum() == 0
+          and few.todo_section.height() == sum(r.sizeHint().height() for r in few_rows),
+          f"h={few.todo_section.height()} rows={len(few_rows)} "
+          f"max={few.todo_section.verticalScrollBar().maximum()}")
+    few.hide()
+
+    # (b2) 9↔7 跨阈值：封顶高度相同，但滚动条显隐 / viewport 宽度必须在当帧对齐
+    def tasks_text(n: int, prefix: str = "任务") -> str:
+        return "\n".join(f"- [ ] {prefix}{i}" for i in range(1, n + 1)) + "\n"
+
+    edge = build_fresh(tasks_text(9))
+    app.processEvents()
+    edge_section = edge.todo_section
+    edge_bar = edge_section.verticalScrollBar()
+    TODO_FILE.write_text(tasks_text(7), encoding="utf-8")
+    edge._on_loaded(dw._read_all(edge.cfg))          # 同步重建（不等事件循环）
+    edge_rows7 = todo_rows(edge)
+    check("9→7 条当帧收回滚动条并让行宽回弹（不等下一轮事件循环）",
+          len(edge_rows7) == 7 and edge_bar.maximum() == 0 and not edge_bar.isVisible()
+          and edge_section.viewport().width() == edge_section.width()
+          and all(r.width() == edge_section.viewport().width() for r in edge_rows7),
+          f"bar max={edge_bar.maximum()} vis={edge_bar.isVisible()} "
+          f"vp={edge_section.viewport().width()}/{edge_section.width()} "
+          f"row0={edge_rows7[0].width() if edge_rows7 else None}")
+    TODO_FILE.write_text(tasks_text(9), encoding="utf-8")
+    edge._on_loaded(dw._read_all(edge.cfg))
+    edge_rows9 = todo_rows(edge)
+    check("7→9 条当帧出现滚动条并收窄 viewport",
+          len(edge_rows9) == 9 and edge_bar.maximum() > 0 and edge_bar.isVisible()
+          and edge_section.viewport().width() < edge_section.width()
+          and all(r.width() == edge_section.viewport().width() for r in edge_rows9),
+          f"bar max={edge_bar.maximum()} vis={edge_bar.isVisible()} "
+          f"vp={edge_section.viewport().width()}/{edge_section.width()}")
+
+    # 收藏页期间待办被刷新：隐藏时别把待恢复的滚动位提前消费/钳掉，切回来仍要在原处
+    edge_bar.setValue(20)
+    app.processEvents()
+    edge.set_list_tab("favorite")
+    app.processEvents()
+    TODO_FILE.write_text(tasks_text(9, "新任务"), encoding="utf-8")
+    edge._on_lists_loaded({"todo": hub.read_todos(edge.cfg, limit=2000)})
+    app.processEvents()
+    edge.set_list_tab("todo")
+    app.processEvents()
+    check("收藏页期间待办被刷新，切回待办后滚动位置仍在",
+          edge_bar.value() == 20, f"value={edge_bar.value()} max={edge_bar.maximum()}")
+
+    # 大肥鱼「挑」到视口外的第 9 条：列表滚过去把它露出来（高亮才看得见）
+    edge._pick_cursor = 8
+    picked_edge = edge.pick_todo_for_user()
+    app.processEvents()
+    check("「挑」到视口外的待办会滚动到可见",
+          picked_edge == "新任务9" and edge_bar.value() > 0,
+          f"picked={picked_edge} value={edge_bar.value()} max={edge_bar.maximum()}")
+    edge.hide()
 
     # (c) 只剩最后一条：勾掉后同步回来必须显示「全部完成」，不能只留空白
     last = build_fresh("- [ ] 只剩这一条\n")
@@ -1204,6 +1318,343 @@ def main() -> int:
 
     TODO_FILE.write_text(saved_11, encoding="utf-8")
     hub.read_events = real_read_events
+
+    # ------------------- 12. 底部抓手：拖动改纵向高度（2026-12-17 用户要求）
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtTest import QTest
+
+    def _tasks_text(n: int) -> str:
+        return "\n".join(f"- [ ] 拖高新任务{i} 📅 2026-12-20 20:00"
+                         for i in range(1, n + 1)) + "\n"
+
+    def _grip_global(w) -> QPointF:
+        grip = w._resize_grip
+        return QPointF(grip.mapToGlobal(grip.rect().center()))
+
+    def _grip_press(w) -> None:
+        grip = w._resize_grip
+        QTest.mousePress(grip, Qt.LeftButton, Qt.NoModifier, grip.rect().center())
+        app.processEvents()
+
+    def _grip_move_to(w, point: QPointF) -> None:
+        grip = w._resize_grip
+        local = QPointF(grip.mapFromGlobal(point.toPoint()))
+        grip.mouseMoveEvent(QMouseEvent(
+            QEvent.MouseMove, local, point, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+        app.processEvents()
+
+    def _grip_release(w, point: QPointF) -> None:
+        grip = w._resize_grip
+        local = grip.mapFromGlobal(point.toPoint())
+        QTest.mouseRelease(grip, Qt.LeftButton, Qt.NoModifier, local)
+        app.processEvents()
+
+    def _drag_grip(w, dy: float, steps: int = 6) -> None:
+        start = _grip_global(w)
+        _grip_press(w)
+        point = start
+        for step in range(1, steps + 1):
+            point = QPointF(start.x(), start.y() + dy * step / steps)
+            _grip_move_to(w, point)
+        _grip_release(w, point)
+
+    # ---- (a) 抓手的位置 / 外观 / 不抢窗口拖动 ----
+    dense = build_fresh(_tasks_text(20))
+    dense.move(80, 40)
+    app.processEvents()
+    screen_avail = dw.screen_available_rect(dense.frameGeometry().center())
+    grip = dense._resize_grip
+    dense_rows = todo_rows(dense)
+    check("底部抓手在卡片底边留白中央，不压输入框 / 待办行",
+          grip.isVisible() and dense.card.rect().contains(grip.geometry())
+          and abs(grip.geometry().center().x() - dense.card.width() // 2) <= 1
+          and grip.geometry().top() > dense.todo_input.geometry().bottom()
+          and grip.geometry().top() > dense.todo_section.geometry().bottom(),
+          f"grip={grip.geometry()} input={dense.todo_input.geometry()} "
+          f"todo={dense.todo_section.geometry()}")
+    check("抓手光标为上下改高，提示写明拖动与双击",
+          grip.cursor().shape() == Qt.SizeVerCursor
+          and "拖动" in grip.toolTip() and "双击" in grip.toolTip(), grip.toolTip())
+    check("按在抓手上不会被当成拖动窗口",
+          dense._drag_point_is_interactive(grip.mapTo(dense, grip.rect().center())) is True)
+    auto_h = dense.height()
+    auto_todo = dense.todo_section.height()
+    check("自动模式仍是原来的 7 行封顶（20 条待办可滚动）",
+          len(dense_rows) == 20 and dense._height_override == 0
+          and dense.todo_section.verticalScrollBar().maximum() > 0
+          and auto_todo == sum(r.sizeHint().height() for r in dense_rows[:dw.TODO_VISIBLE_ROWS]),
+          f"h={auto_h} todo={auto_todo} bar={dense.todo_section.verticalScrollBar().maximum()}")
+
+    # ---- (b) 单击 / 手抖不算改高：不多出配置、不移动窗口 ----
+    pos0 = dense.pos()
+    grip0 = _grip_global(dense)
+    _grip_press(dense)
+    check("按住抓手进入改高态（不是拖窗口）",
+          grip._active and dense._height_drag_start is not None and dense._drag_offset is None,
+          f"active={grip._active} drag_start={dense._height_drag_start} offset={dense._drag_offset}")
+    _grip_move_to(dense, QPointF(grip0.x(), grip0.y() + 1))      # 1px 手抖，不到阈值
+    _grip_release(dense, QPointF(grip0.x(), grip0.y() + 1))
+    check("单击 / 手抖 1px 不算改高：高度、配置、窗口位置都不变",
+          dense.height() == auto_h and dense._height_override == 0
+          and dense.cfg.get("desk_widget_height") is None and dense.pos() == pos0
+          and not grip._active,
+          f"h={dense.height()} override={dense._height_override} "
+          f"cfg={dense.cfg.get('desk_widget_height')} pos={dense.pos()}")
+
+    # ---- (c) 向下拖 120：窗口变高、待办列表同帧多露 120px、抓手仍在光标下 ----
+    _drag_grip(dense, 120)
+    manual_h = dense.height()
+    manual_todo = dense.todo_section.height()
+    grip_end = _grip_global(dense)
+    check("向下拖 120：窗口变高 120，待办列表多露 120",
+          manual_h == auto_h + 120 and manual_todo == auto_todo + 120,
+          f"win {auto_h}->{manual_h} todo {auto_todo}->{manual_todo}")
+    check("拖高时窗口不跟着跑，抓手始终在光标下",
+          dense.pos() == pos0 and abs(grip_end.y() - (grip0.y() + 120)) <= 1
+          and abs(grip_end.x() - grip0.x()) <= 1,
+          f"pos {pos0}->{dense.pos()} grip {grip0}->{grip_end} cursor_y={grip0.y() + 120}")
+    check("拖高松手写进配置且成为手动高度",
+          dense._height_override == manual_h
+          and dense.cfg.get("desk_widget_height") == manual_h,
+          f"override={dense._height_override} cfg={dense.cfg.get('desk_widget_height')}")
+
+    # ---- (d) 手动高度下增删待办 / 切页：窗口高度不动，列表自己伸缩 ----
+    TODO_FILE.write_text(_tasks_text(3), encoding="utf-8")
+    dense._on_loaded(dw._read_all(dense.cfg))
+    app.processEvents()
+    few_rows = todo_rows(dense)
+    check("手动高度下待办变少：窗口高度不变，列表贴合剩余内容",
+          len(few_rows) == 3 and dense.height() == manual_h
+          and dense.todo_section.height() == sum(r.sizeHint().height() for r in few_rows)
+          and dense.todo_section.verticalScrollBar().maximum() == 0,
+          f"h={dense.height()} todo={dense.todo_section.height()} rows={len(few_rows)}")
+    TODO_FILE.write_text(_tasks_text(30), encoding="utf-8")
+    dense._on_loaded(dw._read_all(dense.cfg))
+    app.processEvents()
+    check("手动高度下待办变多：窗口高度不变，列表恢复可滚动",
+          len(todo_rows(dense)) == 30 and dense.height() == manual_h
+          and dense.todo_section.height() == manual_todo
+          and dense.todo_section.verticalScrollBar().maximum() > 0,
+          f"h={dense.height()} todo={dense.todo_section.height()} "
+          f"bar={dense.todo_section.verticalScrollBar().maximum()}")
+    dense.set_list_tab("favorite")
+    app.processEvents()
+    fav_h = dense.height()
+    dense.set_list_tab("todo")
+    app.processEvents()
+    check("手动高度跨收藏 / 待办页签保持，切回待办后列表仍占满",
+          fav_h == manual_h and dense.height() == manual_h
+          and dense.todo_section.height() == manual_todo,
+          f"fav_h={fav_h} back_h={dense.height()} todo={dense.todo_section.height()}")
+
+    # ---- (e) 往上拖 120 缩小；拖过头时由下限顶住 ----
+    _drag_grip(dense, -120)
+    check("向上拖 120：窗口与待办列表一起缩小 120",
+          dense.height() == manual_h - 120 and dense.todo_section.height() == manual_todo - 120
+          and dense.cfg.get("desk_widget_height") == manual_h - 120,
+          f"win {manual_h}->{dense.height()} todo {manual_todo}->{dense.todo_section.height()}")
+    floor_row_h = todo_rows(dense)[0].sizeHint().height()
+    _drag_grip(dense, -5000, steps=8)
+    floor_h = dense.height()
+    check("拖过头：只留 1 行待办可滚动，输入框 / 抓手不重叠，窗口不低于下限",
+          dense.todo_section.height() == floor_row_h
+          and dense.todo_section.verticalScrollBar().maximum() > 0
+          and dense.todo_input.height() == 26
+          and grip.geometry().top() > dense.todo_input.geometry().bottom()
+          and floor_h >= dw.MIN_WIDGET_HEIGHT
+          and dense._height_override == floor_h
+          and dense.cfg.get("desk_widget_height") == floor_h,
+          f"h={floor_h} todo={dense.todo_section.height()} row={floor_row_h} "
+          f"bar={dense.todo_section.verticalScrollBar().maximum()}")
+
+    # ---- (f) 往下拖过头：夹在当前屏可用区内 ----
+    max_h = dense._max_widget_height()
+    _drag_grip(dense, 5000, steps=8)
+    check("拖过头：高度夹在屏幕可用区内，不越过可用区下沿",
+          dense.height() == max_h and dense._height_override == max_h
+          and dense.cfg.get("desk_widget_height") == max_h
+          and dense.frameGeometry().bottom() <= screen_avail.bottom() - 8
+          and dense.height() <= screen_avail.height() - 16,
+          f"h={dense.height()} max={max_h} frame={dense.frameGeometry()} avail={screen_avail}")
+
+    # ---- (g) 双击抓手：恢复自动高度并清配置；不能冒泡去开完整面板 ----
+    opened: list[str] = []
+    dense.open_hub_requested.connect(opened.append)
+    QTest.mouseDClick(grip, Qt.LeftButton, Qt.NoModifier, grip.rect().center())
+    app.processEvents()
+    reset_rows = todo_rows(dense)
+    check("双击抓手恢复自动高度并清掉配置",
+          dense._height_override == 0 and dense.cfg.get("desk_widget_height") == 0
+          and dense.height() == auto_h
+          and dense.todo_section.height()
+          == sum(r.sizeHint().height() for r in reset_rows[:dw.TODO_VISIBLE_ROWS])
+          and dense.pos() == pos0,
+          f"h={dense.height()} auto={auto_h} todo={dense.todo_section.height()} "
+          f"override={dense._height_override} cfg={dense.cfg.get('desk_widget_height')}")
+    check("双击抓手不会顺带打开完整面板", opened == [], str(opened))
+    dense.hide()
+
+    # ---- (h) 自动模式下被下限顶住 / 没得缩：保持自动，不落手动配置 ----
+    compact = build_fresh("")
+    compact.move(80, 40)
+    app.processEvents()
+    compact_h = compact.height()
+    _drag_grip(compact, -120)
+    check("自动模式下缩不动时不强行钉手动高度、不写配置",
+          compact.height() == compact_h and compact._height_override == 0
+          and compact.cfg.get("desk_widget_height") is None,
+          f"h={compact.height()} override={compact._height_override} "
+          f"cfg={compact.cfg.get('desk_widget_height')}")
+    compact.hide()
+
+    # ---- (i) 配置持久化：重开按上次手动高度恢复，非法值回自动，超大值夹到屏内 ----
+    cfg_saved = FakeCfg()
+    cfg_saved["desk_widget_height"] = 460
+    cfg_saved["desk_widget_pos"] = "80,60"
+    TODO_FILE.write_text(_tasks_text(30), encoding="utf-8")
+    restored = dw.DeskWidget(cfg_saved)
+    restored.reload = lambda force=False: None
+    restored._reload_lists = lambda todo=True, favorites=True: None
+    restored.show_widget()
+    restored._watch_timer.stop()
+    restored._on_loaded(dw._read_all(cfg_saved))
+    app.processEvents()
+    check("重开恢复上次手动高度（show_widget 的 adjustSize 没把它压回自动）",
+          restored.height() == 460 and restored._height_override == 460
+          and restored.pos() == QPoint(80, 60)
+          and restored.todo_section.height() == auto_todo + (460 - auto_h),
+          f"h={restored.height()} override={restored._height_override} pos={restored.pos()} "
+          f"todo={restored.todo_section.height()} expect={auto_todo + (460 - auto_h)}")
+    restored.hide()
+
+    cfg_bad = FakeCfg()
+    cfg_bad["desk_widget_height"] = "不是数字"
+    bad = dw.DeskWidget(cfg_bad)
+    bad.reload = lambda force=False: None
+    bad.show()
+    bad._on_loaded(dw._read_all(cfg_bad))
+    app.processEvents()
+    check("非法高度配置回退到自动高度",
+          bad._height_override == 0 and bad.height() == auto_h,
+          f"h={bad.height()} auto={auto_h} override={bad._height_override}")
+    bad.hide()
+
+    cfg_big = FakeCfg()
+    cfg_big["desk_widget_height"] = "99999"
+    big = dw.DeskWidget(cfg_big)
+    big.reload = lambda force=False: None
+    big.show_widget()
+    big._watch_timer.stop()
+    big._on_loaded(dw._read_all(cfg_big))
+    app.processEvents()
+    check("超大历史高度被夹到当前屏可用区并整窗留在屏内",
+          big.height() == screen_avail.height() - 16
+          and big.frameGeometry().top() >= screen_avail.top()
+          and big.frameGeometry().bottom() <= screen_avail.bottom(),
+          f"h={big.height()} frame={big.frameGeometry()} avail={screen_avail}")
+    big.hide()
+
+    # ---- (i2) 评审补的边界：隐藏态补量 / 矮高度下刷新不丢滚动位 / 拖动中被隐藏 ----
+    # show_widget 补量时窗口还没 show：不能拿 todo_section.isVisible() 判当前页签
+    # （那时它恒为 False，手动高度下的待办就不会伸缩）。
+    hidden_w = build_fresh(_tasks_text(20))
+    hidden_w.move(80, 40)
+    app.processEvents()
+    hidden_auto_h = hidden_w.height()
+    hidden_auto_todo = hidden_w.todo_section.height()
+    hidden_w.hide()
+    app.processEvents()
+    hidden_w._height_override = hidden_auto_h + 90
+    hidden_w._fit_height()
+    check("窗口隐藏时也能按手动高度伸缩待办列表（show_widget 补量路径）",
+          hidden_w.todo_section.height() == hidden_auto_todo + 90
+          and hidden_w.height() == hidden_auto_h + 90,
+          f"h={hidden_w.height()} todo={hidden_w.todo_section.height()} "
+          f"expect={hidden_auto_h + 90}/{hidden_auto_todo + 90}")
+    hidden_w.show()
+    hidden_w._watch_timer.stop()
+    app.processEvents()
+    check("重新显示后隐藏态算好的手动高度仍在",
+          hidden_w.height() == hidden_auto_h + 90
+          and hidden_w.todo_section.height() == hidden_auto_todo + 90,
+          f"h={hidden_w.height()} todo={hidden_w.todo_section.height()}")
+    hidden_w.hide()
+
+    # 手动拖矮后滚动到底再刷新：_fit_height 的两次量高不能把 bar.value() 夹回上方
+    sw = build_fresh(_tasks_text(30))
+    sw.move(80, 40)
+    app.processEvents()
+    _drag_grip(sw, -140)
+    sw_bar = sw.todo_section.verticalScrollBar()
+    sw_bar.setValue(sw_bar.maximum())
+    app.processEvents()
+    sw_bottom = int(sw_bar.value())
+    check("手动拖矮后待办仍可滚动到底", sw_bottom > 0 and sw.height() < auto_h,
+          f"h={sw.height()} todo={sw.todo_section.height()} bar={sw_bottom}/{sw_bar.maximum()}")
+    sw._fit_height()
+    app.processEvents()
+    check("手动矮高度下 _fit_height 不会把滚动位置夹回上方",
+          sw_bar.value() == sw_bottom, f"{sw_bottom} -> {sw_bar.value()} max={sw_bar.maximum()}")
+    sw._render()
+    app.processEvents()
+    check("手动矮高度下重建列表后滚动位置仍在原处",
+          sw_bar.value() == sw_bottom, f"{sw_bottom} -> {sw_bar.value()} max={sw_bar.maximum()}")
+    sw.hide()
+
+    # ---- (j) 贴边展开态拖高：顶边不动、抓手跟着光标、拖动中不自动收起 ----
+    dockw = build_fresh(_tasks_text(20))
+    dockw.move(screen_avail.left() - dockw.card.x(), 150)
+    dockw.dock_to("left", animate=False)
+    dockw.set_dock_expanded(True, animate=False)
+    dockw._dock_watch.stop()
+    app.processEvents()
+    top0 = dockw.card_frame_rect().top()
+    dh0 = dockw.height()
+    dg0 = _grip_global(dockw)
+    _grip_press(dockw)
+    hold_ok = dockw._dock_hold_active()
+    dockw._on_dock_watch()
+    timer_ok = not dockw._dock_hide_timer.isActive()
+    _grip_move_to(dockw, QPointF(dg0.x(), dg0.y() + 20))
+    dg_end = QPointF(dg0.x(), dg0.y() + 80)
+    _grip_move_to(dockw, dg_end)
+    dg_now = _grip_global(dockw)
+    check("贴边展开态拖高：顶边不动、抓手跟光标、拖动中不自动收起",
+          hold_ok and timer_ok and dockw.dock_side() == "left"
+          and dockw._dock_progress > 0.99 and dockw.height() == dh0 + 80
+          and dockw.card_frame_rect().top() == top0
+          and abs(dg_now.y() - dg_end.y()) <= 1,
+          f"hold={hold_ok} timer={timer_ok} side={dockw.dock_side()} "
+          f"h={dh0}->{dockw.height()} top={top0}->{dockw.card_frame_rect().top()} "
+          f"grip_y={dg_now.y()} cursor_y={dg_end.y()}")
+    _grip_release(dockw, dg_end)
+    check("贴边态松手仍是贴边展开，手动高度落定并写配置",
+          dockw.dock_side() == "left" and not dockw.is_dock_collapsed()
+          and dockw.height() == dh0 + 80
+          and dockw.cfg.get("desk_widget_height") == dh0 + 80,
+          f"side={dockw.dock_side()} collapsed={dockw.is_dock_collapsed()} "
+          f"h={dockw.height()} cfg={dockw.cfg.get('desk_widget_height')}")
+    dockw.release_dock(persist=False)
+    dockw.hide()
+
+    # 拖动途中被隐藏（关闭小组件等）：拖动状态必须清掉，否则 hold 永远为真、贴边不再收起。
+    intr = build_fresh(_tasks_text(20))
+    intr.move(80, 40)
+    app.processEvents()
+    intr_g0 = _grip_global(intr)
+    _grip_press(intr)
+    _grip_move_to(intr, QPointF(intr_g0.x(), intr_g0.y() + 60))
+    intr_h_mid = intr.height()
+    intr.hide()
+    app.processEvents()
+    check("拖动中被隐藏：清掉拖动状态与 hold，不卡住贴边收起",
+          intr._height_drag_start is None and not intr._resize_grip._active
+          and intr._dock_hold_active() is False
+          and intr.cfg.get("desk_widget_height") == intr_h_mid
+          and intr.height() == intr_h_mid,
+          f"drag={intr._height_drag_start} active={intr._resize_grip._active} "
+          f"hold={intr._dock_hold_active()} h={intr.height()} cfg={intr.cfg.get('desk_widget_height')}")
 
     print(f"\n{len(PASS)} 通过 / {len(FAIL)} 失败")
     if FAIL:
