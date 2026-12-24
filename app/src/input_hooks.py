@@ -336,6 +336,7 @@ class InputHooks(QObject):
         previous = {name: spec for name, spec in self._hotkeys}
         parsed: list[tuple[str, dict]] = []
         rejected: list[str] = []
+        seen: dict[tuple, str] = {}
         for name, combo in pairs:
             spec = parse_hotkey(combo)
             problem = ""
@@ -346,11 +347,22 @@ class InputHooks(QObject):
             elif not any(spec.get(k) for k in ("ctrl", "alt", "shift", "win")) \
                     and not is_modifier_free_key(spec["key"]):
                 problem = "至少要有一个修饰键（F1–F24 可单独使用）"
+            signature = (
+                tuple(spec.get(field) for field in ("ctrl", "alt", "shift", "win", "key"))
+                if spec else None
+            )
+            if not problem and signature in seen:
+                problem = "与其他功能重复"
             if problem:
                 rejected.append(f"{combo or '(空)'}：{problem}")
                 if name in previous:
-                    parsed.append((name, previous[name]))
+                    old_spec = previous[name]
+                    old_signature = tuple(old_spec.get(field) for field in ("ctrl", "alt", "shift", "win", "key"))
+                    if old_signature not in seen:
+                        seen[old_signature] = name
+                        parsed.append((name, old_spec))
                 continue
+            seen[signature] = name
             parsed.append((name, spec))
             logger.info("注册快捷键 %s -> %s", name, hotkey_display(combo))
         self._hotkeys = parsed

@@ -16,7 +16,8 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -222,7 +223,6 @@ class ScreenshotInlineToolbar(QFrame):
 
         # ---- 第三行：色板 + 线宽 | 历史 | 输出 ---------------------------
         self._style_items: list[QWidget] = []
-        ring = styles.mix(styles.SURFACE, styles.TEXT, 0.28)
         for color in SWATCHES:
             swatch = QPushButton(self)
             swatch.setObjectName("Swatch")
@@ -231,14 +231,6 @@ class ScreenshotInlineToolbar(QFrame):
             swatch.setFocusPolicy(Qt.NoFocus)
             swatch.setCheckable(True)
             swatch.setToolTip(f"颜色 {color}")
-            swatch.setStyleSheet(
-                "QPushButton {"
-                f" background: {color}; border: 2px solid {ring};"
-                " border-radius: 6px; padding: 0;"
-                "}"
-                f" QPushButton:hover {{ border-color: {styles.TEXT_DIM}; }}"
-                f" QPushButton:checked {{ background: {color}; border: 2px solid {styles.ACCENT}; }}"
-            )
             swatch.clicked.connect(lambda checked=False, c=color: self.select_color(c))
             self.swatches[color] = swatch
             self._style_items.append(swatch)
@@ -335,11 +327,35 @@ class ScreenshotInlineToolbar(QFrame):
             QFrame#ToolbarSep {{ background: {sep_color}; border: none; border-radius: 0; }}
             """
         )
+        # 色板也有自己的逐控件 QSS（画颜色块），换肤时要一起重刷。
+        ring = styles.mix(styles.SURFACE, styles.TEXT, 0.28)
+        for color, swatch in self.swatches.items():
+            swatch.setStyleSheet(
+                "QPushButton {"
+                f" background: {color}; border: 2px solid {ring};"
+                " border-radius: 6px; padding: 0;"
+                "}"
+                f" QPushButton:hover {{ border-color: {styles.TEXT_DIM}; }}"
+                f" QPushButton:checked {{ background: {color}; border: 2px solid {styles.ACCENT}; }}"
+            )
+
+    def apply_theme(self) -> None:
+        """主题切换后重刷按钮 / 色板样式（复用的工具栏也必须跟上）。"""
+        self._apply_style()
+        self.update()
 
     # ------------------------------------------------------------- 状态
     def select_tool(self, tool: str) -> None:
-        for key, button in self.tool_buttons.items():
-            button.setChecked(key == tool)
+        if tool not in self.tool_buttons:
+            # 独占 QButtonGroup 会静默忽略对当前选中项 setChecked(False)：
+            # 贴图旁工具栏每次弹出要清掉上次的工具高亮，必须临时关掉独占。
+            self._tool_group.setExclusive(False)
+            for button in self.tool_buttons.values():
+                button.setChecked(False)
+            self._tool_group.setExclusive(True)
+        else:
+            for key, button in self.tool_buttons.items():
+                button.setChecked(key == tool)
         if hasattr(self, "width_label"):
             # 线宽同时决定文字字号；选文字工具时直接叫「字号」，用户才知道在哪改大小。
             is_text = tool == "text"
@@ -526,3 +542,134 @@ class ScreenshotInlineToolbar(QFrame):
                 if widget is button or button in widget.findChildren(QPushButton):
                     return index
         return -1
+
+
+class PinActionBar(QWidget):
+    """单击桌面贴图时，贴着贴图弹出的轻量操作条。
+
+    只承载同一个 ScreenshotInlineToolbar：文本动作（翻译 / 取字 / 记录 / DSH /
+    保存 / GIF）直接对贴图图片执行；点某个标注工具才进入截图浮层的画布继续编辑。
+    它**不盖住贴图、不抓全屏底图**，所以单击贴图可以立刻弹出（不必死等系统双击
+    间隔），第二下点击仍落在贴图上，双击关闭照常生效。
+    """
+
+    action_triggered = Signal(str)
+    tool_selected = Signal(str)
+    color_selected = Signal(str)
+    width_changed = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from .components import apply_shadow
+
+        self.setWindowFlags(
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 16)
+        outer.setSpacing(0)
+        self.bar = ScreenshotInlineToolbar(self)
+        outer.addWidget(self.bar)
+        self._shadow = apply_shadow(self.bar, blur=24, alpha=130, dy=6)
+        self.bar.action_triggered.connect(self.action_triggered.emit)
+        self.bar.tool_selected.connect(self.tool_selected.emit)
+        self.bar.color_selected.connect(self.color_selected.emit)
+        self.bar.width_changed.connect(self.width_changed.emit)
+        # 已经是桌面贴图：不给再钉一次；其它动作与标注工具都正常可用。
+        pin_button = self.bar.action_buttons["pin"]
+        pin_button.setEnabled(False)
+        pin_button.setToolTip("当前已是桌面贴图；进入标注后再点小图钉可替换这张贴图")
+        self.reset_state()
+
+    def reset_state(self, *, color: str | None = None, width: int | None = None) -> None:
+        """每次弹出前清掉上次的工具高亮与历史；颜色 / 线宽沿用上次选择。"""
+        self.bar.select_tool("")
+        self.bar.select_color(str(color or DEFAULT_COLOR), emit=False)
+        self.bar.set_width(DEFAULT_WIDTH if width is None else int(width))
+        self.bar.set_history(False, False)
+
+    def apply_theme(self) -> None:
+        self.bar.apply_theme()
+        self._shadow.setColor(styles.qc("#000000", styles.shadow_alpha() / 255))
+        self._shadow.setBlurRadius(styles.shadow_blur())
+
+    def show_near(self, pin_rect: QRect) -> None:
+        """贴在贴图旁：下 → 上 → 右 → 左 → 贴图内部上/下沿兜底。
+
+        整窗（含阴影留白）都夹进所在屏可用区；内部兜底时避开当前光标，
+        这样双击的第二下不会落到工具栏按钮上。
+        """
+        pin_rect = QRect(pin_rect)
+        # 贴图跨屏时选重叠面积最大的那块屏（screenAt(center) 在贴图大部分在屏外时会选错）。
+        screen = None
+        best = 0
+        for candidate in QGuiApplication.screens():
+            overlap = candidate.availableGeometry().intersected(pin_rect)
+            if overlap.isValid():
+                now = overlap.width() * overlap.height()
+                if now > best:
+                    best = now
+                    screen = candidate
+        if screen is None:
+            screen = QGuiApplication.screenAt(pin_rect.center()) or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+        # 外层窗口的阴影留白（同 __init__ 里的 margins）
+        ml, mt, mr, mb = 10, 10, 10, 16
+        pad = 8
+        max_width = max(240, area.width() - pad * 2 - (ml + mr))
+        bar_size = self.bar.fit_width(max_width)
+        bar_w, bar_h = bar_size.width(), bar_size.height()
+        outer_w, outer_h = bar_w + ml + mr, bar_h + mt + mb
+        left = area.left() + pad
+        top = area.top() + pad
+        right = max(left, area.right() + 1 - pad - outer_w)
+        bottom = max(top, area.bottom() + 1 - pad - outer_h)
+
+        def outer_at(bar_x: int, bar_y: int) -> QRect:
+            return QRect(bar_x - ml, bar_y - mt, outer_w, outer_h)
+
+        def inside_x(rect: QRect) -> QRect:
+            return QRect(min(max(rect.x(), left), right), rect.y(), outer_w, outer_h)
+
+        # 下 / 上：水平方向可夹取；垂直必须真正放得下才算候选。
+        candidates: list[QRect] = []
+        below = outer_at(pin_rect.left(), pin_rect.bottom() + 1 + pad)
+        if top <= below.y() <= bottom:
+            candidates.append(inside_x(below))
+        above = outer_at(pin_rect.left(), pin_rect.top() - pad - bar_h)
+        if top <= above.y() <= bottom:
+            candidates.append(inside_x(above))
+        # 左右：得完整放得下才用（夹回会盖住贴图）。
+        right_side = outer_at(pin_rect.right() + 1 + pad, pin_rect.top())
+        if left <= right_side.x() <= right:
+            candidates.append(QRect(right_side.x(), min(max(right_side.y(), top), bottom),
+                                    outer_w, outer_h))
+        left_side = outer_at(pin_rect.left() - pad - bar_w, pin_rect.top())
+        if left <= left_side.x() <= right:
+            candidates.append(QRect(left_side.x(), min(max(left_side.y(), top), bottom),
+                                    outer_w, outer_h))
+        if candidates:
+            self.setGeometry(candidates[0])
+        else:
+            # 四边都放不下（全屏 / 近全屏贴图）：压进贴图内部上/下沿。优先选不盖住
+            # 当前光标（双击的第二下要落回贴图上）的那一侧。
+            low = QRect(min(max(outer_at(pin_rect.left(), 0).x(), left), right),
+                        bottom, outer_w, outer_h)
+            high = QRect(low.x(), top, outer_w, outer_h)
+            cursor = QCursor.pos()
+            # 用整窗矩形算（透明留白在 Windows 上照样拦截鼠标，不能只比可见工具栏）。
+            low_hits = low.contains(cursor)
+            high_hits = high.contains(cursor)
+            if low_hits and not high_hits:
+                chosen = high
+            elif high_hits and not low_hits:
+                chosen = low
+            else:
+                chosen = low if cursor.y() < pin_rect.center().y() else high
+            self.setGeometry(chosen)
+        self.show()
+        self.raise_()

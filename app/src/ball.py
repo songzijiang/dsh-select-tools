@@ -4011,6 +4011,8 @@ class ChatBall(QObject):
         self._local_until = 0.0
         #: 当前气泡里挂的是不是 dsh 状态（false = 球自己的提示，别去动它）
         self._dsh_showing = False
+        #: 截图浮层显示期间（app 控制）：不再冒任何气泡；DSH 会话状态照常累积，解除后重画。
+        self._bubbles_suppressed = False
         self._dsh_timer = QTimer(self)
         self._dsh_timer.setInterval(DSH_BUBBLE_ROTATE_MS)
         self._dsh_timer.timeout.connect(self._tick_dsh)
@@ -4249,9 +4251,43 @@ class ChatBall(QObject):
         用户 2026-12-09 要求"悬浮球收起来就不要再显示气泡"。住进桌面小组件时不算
         收起 —— 那时还没冒的提示走小组件自己的说话回调。
         """
+        if self._bubbles_suppressed:
+            return False
         if self._resident_in_desk:
             return True
         return self.is_ball_visible() and not self.ball.is_dock_collapsed()
+
+    def set_bubbles_suppressed(self, suppressed: bool) -> None:
+        """截图 / 标注期间临时不冒气泡，解除后把 DSH 状态恢复画出来。
+
+        气泡窗口是同级 topmost，晚于浮层 show() 就会盖在冻结画面上面。这里只停显示、
+        不清 ``_dsh_sessions``：截图期间会话仍可能在换场景，恢复后要看到最新那条。
+        抑制期间 ``notify()`` 在 ``_voice.pick`` 之前就返回，不消耗轮播游标；进入抑制时
+        把 ``_local_until`` 清零，免得被收掉的本地提示恢复后继续占位。
+        """
+        suppressed = bool(suppressed)
+        if suppressed == self._bubbles_suppressed:
+            return
+        self._bubbles_suppressed = suppressed
+        if suppressed:
+            self._local_until = 0.0
+            self._dsh_timer.stop()
+            self._dsh_showing = False
+            self.bubble.dismiss(immediate=True)
+            return
+        if not self._bubbles_allowed():
+            return
+        self._drop_expired_terminals()
+        if (not self._dsh_sessions and self._resident_in_desk
+                and callable(self._resident_dsh_cb)):
+            # 抑制期间最后一条会话到点 / 被撤掉了：恢复时 _render_dsh_bubbles 的
+            # “没有会话”分支只看 _dsh_showing（已被清 False），会漏清小组件上的旧文案。
+            try:
+                self._resident_dsh_cb([], "", False)
+            except Exception:
+                logger.debug("恢复时清空小组件过期 DSH 状态失败", exc_info=True)
+            return
+        self._render_dsh_bubbles()
 
     def _on_dock_formed(self, formed: bool) -> None:
         """靠边收起的形态翻转：收成条立刻收掉气泡；展开回球再把挂着的 dsh 状态画回来。"""

@@ -43,7 +43,7 @@ from .utils import logger
 
 #: (动作名, 按钮文字, 提示)
 TOOLS: list[tuple[str, str, str]] = [
-    ("select", "↖ 选择", "选择：点选标注后拖动移动，拖角/端点缩放；Delete 删除，改色/粗细即时生效"),
+    ("select", "↖ 选择", "选择：拖动空白处移动选区；点选标注可移动、拖角/端点缩放、改色/粗细或 Delete 删除"),
     ("rect", "▭ 矩形", "矩形：拖动绘制"),
     ("ellipse", "◯ 椭圆", "椭圆：拖动绘制"),
     ("arrow", "↗ 箭头", "箭头：从起点拖向终点"),
@@ -360,6 +360,40 @@ class AnnotationDocument:
         """原地修改 ops 前调用：压入当前快照并清空重做栈。"""
         self._push_history()
 
+    def pop_last_add(self, op: dict, *, restore_redo: list[list[dict]] | None = None) -> bool:
+        """无痕撤销刚通过 add() 追加的末尾 op（序号工具双击回滚用）。
+
+        只弹出末尾那一条与它对应的历史快照；ops 里的其它对象身份保持不变，
+        重做栈还原成 add() 之前的快照，避免双击复制污染撤销 / 重做历史。
+        """
+        if not self.ops or self.ops[-1] is not op or not self._undo_stack:
+            return False
+        self.ops.pop()
+        self._undo_stack.pop()
+        if restore_redo is not None:
+            self.redo_stack = list(restore_redo)
+        self.rebuild()
+        return True
+
+    def rebase(self, image: QImage, dx: float = 0.0, dy: float = 0.0) -> None:
+        """替换裁剪底图，并按底图像素偏移平移当前 ops 与全部撤销 / 重做快照。
+
+        调整截图选区边框时，新底图是同一冻结背景的另一块裁剪；已有标注要钉在原
+        屏幕位置上，所以需要在新的底图坐标系里整体平移，历史快照也必须一起平移。
+        """
+        self.base = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        self.base.setDevicePixelRatio(1.0)
+        if dx != 0.0 or dy != 0.0:
+            for op in self.ops:
+                _op_move_by(op, dx, dy)
+            for snapshot in self._undo_stack:
+                for op in snapshot:
+                    _op_move_by(op, dx, dy)
+            for snapshot in self.redo_stack:
+                for op in snapshot:
+                    _op_move_by(op, dx, dy)
+        self.rebuild()
+
     def _push_history(self) -> None:
         self._undo_stack.append(deepcopy(self.ops))
         self.redo_stack.clear()
@@ -444,11 +478,18 @@ class AnnotationCanvas(QWidget):
         #: doc.base × scale；高 DPI 下选区逻辑宽高乘 DPR 后取整会有 ±1px 误差，
         #: 固定尺寸会让选框内画面与选框外底图错开一像素。
         self.fit_geometry = bool(fit_geometry)
-        self.tool = "rect"
+        self.tool = "select"
         self.color = DEFAULT_COLOR
         self.width_value = DEFAULT_WIDTH
         self._draft: dict | None = None
         self._pending_double_copy = False
+        #: 最近一次序号单击提交：(op, 时间戳, 抬起位置, 提交前的 redo 快照)。
+        #: 序号工具下双击时用它把第一下已经提交的那枚序号无痕回滚。
+        self._last_step_commit: dict | None = None
+        #: 内联截图浮层注入的选区边框委托：handler(kind, event) -> 是否已处理。
+        self._border_handler = None
+        #: 拖动选区边框期间显示的新裁剪预览（由浮层提供）；None = 正常画布。
+        self._crop_preview: QImage | None = None
         self._press_img: QPointF | None = None
         self._press_widget: QPointF | None = None
         self._text_edit: _InlineText | None = None
@@ -486,7 +527,7 @@ class AnnotationCanvas(QWidget):
             self.setFixedSize(natural_w, natural_h)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setCursor(Qt.CrossCursor)
+        self.restore_tool_cursor()
 
     # ------------------------------------------------------------- 坐标
     def _sx(self) -> float:
@@ -512,6 +553,7 @@ class AnnotationCanvas(QWidget):
         self._cancel_pending_text_edit()
         self._draft = None
         self.tool = tool
+        self._last_step_commit = None
         if tool != "text":
             self._selected_text = None
         if tool != "select":
@@ -523,7 +565,7 @@ class AnnotationCanvas(QWidget):
         self._shape_drag_press = None
         self._shape_drag_origin = None
         self._shape_drag_moved = False
-        self.setCursor(Qt.IBeamCursor if tool == "text" else Qt.ArrowCursor if tool == "select" else Qt.CrossCursor)
+        self.restore_tool_cursor()
         self.update()
 
     @staticmethod
@@ -590,6 +632,85 @@ class AnnotationCanvas(QWidget):
                 self.copy_requested.emit()
             except RuntimeError:
                 pass
+
+    # ------------------------------------------------------------- 选区边框委托
+    def set_border_handler(self, handler) -> None:
+        """注入选区边框缩放委托（截图浮层用；独立编辑器保持 None 零影响）。"""
+        self._border_handler = handler
+
+    def set_crop_preview(self, image: QImage | None) -> None:
+        """拖动选区边框时显示的新裁剪预览；None 恢复正常画布绘制。"""
+        self._crop_preview = image
+        self.update()
+
+    def restore_tool_cursor(self) -> None:
+        cursor = (
+            Qt.IBeamCursor if self.tool == "text"
+            else Qt.ArrowCursor if self.tool == "select"
+            else Qt.CrossCursor
+        )
+        if self.cursor().shape() != cursor:
+            self.setCursor(cursor)
+
+    def is_interaction_active(self) -> bool:
+        """画布是否正在绘制 / 拖拽标注或挂起双击复制（此时别被边框热区抢占）。"""
+        return (
+            self._draft is not None
+            or self._text_drag_op is not None
+            or self._shape_drag_mode is not None
+            or self._pending_double_copy
+        )
+
+    def hits_selected_shape_handle(self, widget_pos: QPointF) -> bool:
+        """选择工具下点在贴边图形的控制点上时，优先归图形缩放而不是选区缩放。"""
+        return (
+            self.tool == "select"
+            and self._has_op(self._selected_shape)
+            and self._shape_handle_at(self._selected_shape, widget_pos) is not None
+        )
+
+    def hits_annotation(self, widget_pos: QPointF) -> bool:
+        """控件坐标是否命中已选标注控制点或任意标注元素。"""
+        if self.hits_selected_shape_handle(widget_pos):
+            return True
+        return self._shape_at(self._to_image(widget_pos)) is not None
+
+    def can_start_selection_move(self, widget_pos: QPointF) -> bool:
+        """选择工具下按下空白处（非标注、非文字输入/抑制窗）→ 允许移动整个选区。"""
+        return (
+            self.tool == "select"
+            and self._text_edit is None
+            and time.monotonic() >= self._suppress_canvas_press_until
+            and not self.is_interaction_active()
+            and not self.hits_annotation(widget_pos)
+        )
+
+    def clear_selection(self) -> None:
+        """清空当前选中的标注图形 / 文字。"""
+        if self._selected_shape is not None or self._selected_text is not None:
+            self._selected_shape = None
+            self._selected_text = None
+            self.update()
+
+    def prepare_for_selection_resize(self) -> None:
+        """开始拖动选区边框前：提交未完成文字、清空挂起编辑与临时拖拽态。"""
+        self._cancel_pending_text_edit()
+        if self._text_edit is not None:
+            self.commit_text()
+        self._suppress_canvas_press_until = 0.0
+        self._draft = None
+        self._text_drag_op = None
+        self._text_drag_press = None
+        self._text_drag_moved = False
+        self._shape_drag_mode = None
+        self._shape_drag_handle = None
+        self._shape_drag_press = None
+        self._shape_drag_origin = None
+        self._shape_drag_moved = False
+        self._pending_double_copy = False
+        self._press_img = None
+        self._press_widget = None
+        self._last_step_commit = None
 
     def _shape_at(self, image_pos: QPointF) -> dict | None:
         for op in reversed(self.doc.ops):
@@ -674,6 +795,11 @@ class AnnotationCanvas(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        if self._crop_preview is not None:
+            # 拖动选区边框期间的临时预览（已标注缓存按新裁剪范围合成）。
+            painter.drawImage(self.rect(), self._crop_preview)
+            painter.end()
+            return
         painter.drawImage(self.rect(), self._preview_image if self._preview_image is not None else self.doc.cache)
         draft = self._draft
         if draft:
@@ -729,18 +855,24 @@ class AnnotationCanvas(QWidget):
 
     # ------------------------------------------------------------- 鼠标
     def mousePressEvent(self, event):  # noqa: N802
+        if self._border_handler is not None and self._border_handler("press", event):
+            return
         self._cancel_pending_text_edit()
         if event.button() == Qt.RightButton:
             self._draft = None
             self._text_drag_op = None
             self._text_drag_press = None
             self._text_drag_moved = False
+            self._last_step_commit = None
             if self._text_edit is not None:
                 self._cancel_text()
             self.update()
             return
         if event.button() != Qt.LeftButton:
             return
+        # 真实双击的第二下是 MouseButtonDblClick 而不是 mousePressEvent，不会走到这里；
+        # 新的左键按下意味着上一次单击已经结束，清掉序号回滚锚点。
+        self._last_step_commit = None
         if time.monotonic() < self._suppress_canvas_press_until:
             self._suppress_canvas_press_until = 0.0
             self._press_img = None
@@ -759,7 +891,11 @@ class AnnotationCanvas(QWidget):
         self._press_widget = QPointF(position)
         kind = self.tool
         if kind == "select":
-            hit = self._shape_at(image_pos)
+            handle = (
+                self._shape_handle_at(self._selected_shape, position)
+                if self._has_op(self._selected_shape) else None
+            )
+            hit = self._selected_shape if handle is not None else self._shape_at(image_pos)
             if hit is None:
                 self._selected_shape = None
                 self._shape_drag_mode = None
@@ -772,7 +908,8 @@ class AnnotationCanvas(QWidget):
             self._shape_drag_origin = deepcopy(hit)
             self._shape_drag_press = QPointF(position)
             self._shape_drag_moved = False
-            handle = self._shape_handle_at(hit, position)
+            if handle is None:
+                handle = self._shape_handle_at(hit, position)
             self._shape_drag_handle = handle
             self._shape_drag_mode = "resize" if handle is not None else "move"
             self._sync_style_from_op(hit)
@@ -816,6 +953,8 @@ class AnnotationCanvas(QWidget):
         self.update()
 
     def mouseMoveEvent(self, event):  # noqa: N802
+        if self._border_handler is not None and self._border_handler("move", event):
+            return
         shape_op = self._selected_shape
         shape_mode = self._shape_drag_mode
         if shape_mode is not None and shape_op is not None and self._shape_drag_press is not None:
@@ -829,6 +968,11 @@ class AnnotationCanvas(QWidget):
                 self._shape_drag_moved = True
                 self.doc.checkpoint()
                 self.setCursor(Qt.ClosedHandCursor if shape_mode == "move" else Qt.SizeFDiagCursor)
+            # 每次都从「按下时的原始快照」出发：移动按鼠标总位移重新定位，缩放按
+            # 原始对角点锚定。直接在上一帧结果上继续改，多个 mouseMove 会把总位移
+            # 重复叠加（移动越飞越远）；缩放拖过对边后锚点也会逐帧漂移。
+            shape_op.clear()
+            shape_op.update(deepcopy(origin))
             if shape_mode == "resize":
                 handle = self._shape_drag_handle if self._shape_drag_handle is not None else 0
                 _op_resize_to(shape_op, handle, self._to_image(event.position()))
@@ -884,6 +1028,8 @@ class AnnotationCanvas(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event):  # noqa: N802
+        if self._border_handler is not None and self._border_handler("release", event):
+            return
         if event.button() != Qt.LeftButton:
             return
         if self._shape_drag_mode is not None:
@@ -895,7 +1041,7 @@ class AnnotationCanvas(QWidget):
             self._shape_drag_moved = False
             self._press_widget = None
             self._press_img = None
-            self.setCursor(Qt.ArrowCursor if self.tool == "select" else Qt.CrossCursor)
+            self.restore_tool_cursor()
             if moved:
                 self.changed.emit()
             self.update()
@@ -910,7 +1056,7 @@ class AnnotationCanvas(QWidget):
             self._press_img = None
             self._press_widget = None
             self._pending_double_copy = False
-            self.setCursor(Qt.IBeamCursor if self.tool == "text" else Qt.CrossCursor)
+            self.restore_tool_cursor()
             if moved:
                 # 位置已在 mouseMove 里改好并重建；这里更新撤销按钮状态即可。
                 self.changed.emit()
@@ -951,11 +1097,19 @@ class AnnotationCanvas(QWidget):
                 moved = max(abs(release_pos.x() - press_widget.x()), abs(release_pos.y() - press_widget.y()))
             if press_img is not None and moved < 6.0:
                 radius = max(12.0, float(self.width_value) * 5.0)
-                self._commit({
+                step_op = {
                     "type": "step", "x": press_img.x(), "y": press_img.y(),
                     "number": self.doc.next_step_number(), "radius": radius,
                     "color": self.color, "width": self.width_value,
-                })
+                }
+                previous_redo = list(self.doc.redo_stack)
+                self._commit(step_op)
+                self._last_step_commit = {
+                    "op": step_op,
+                    "at": time.monotonic(),
+                    "pos": QPointF(release_pos),
+                    "redo": previous_redo,
+                }
             self._press_img = self._press_widget = None
             self.update()
             return
@@ -976,14 +1130,42 @@ class AnnotationCanvas(QWidget):
                 self._commit(draft)
         self.update()
 
-    def mouseDoubleClickEvent(self, event):  # noqa: N802
-        """双击画布 = 复制并关闭（保留 0.7.5 起「双击截图区域复制」的习惯）。
+    def _step_commit_matches(self, pos: QPointF) -> bool:
+        commit = self._last_step_commit
+        if not commit:
+            return False
+        interval = max(0.5, float(QApplication.doubleClickInterval()) / 1000.0 + 0.15)
+        if time.monotonic() - float(commit.get("at", 0.0)) > interval:
+            return False
+        ref = commit.get("pos")
+        if ref is None:
+            return False
+        max_distance = max(12.0, float(QApplication.startDragDistance()) * 2.0)
+        return max(abs(pos.x() - ref.x()), abs(pos.y() - ref.y())) <= max_distance
 
-        除序号工具（单击连续标号）外都生效：文字工具刚点开的空输入框、已选中文字
-        还在等双击窗口的改字请求都会先取消，不抢这次双击；已有文字的输入框内双击
-        由 QLineEdit 自己选词，不会走到画布这里。
+    def _rollback_recent_step_if_matched(self, pos: QPointF) -> None:
+        """序号工具双击：把第一下抬起时已提交的那枚序号无痕回滚。"""
+        commit = self._last_step_commit
+        if not commit or not self._step_commit_matches(pos):
+            self._last_step_commit = None
+            return
+        self._last_step_commit = None
+        if self.doc.pop_last_add(commit.get("op"), restore_redo=commit.get("redo")):
+            self.changed.emit()
+            self.update()
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        """双击画布 = 复制并关闭（任何标注工具下都生效）。
+
+        序号工具也遵此约定：双击第一下可能已经提交了一枚序号，进入这里时先把
+        刚提交的那一枚无痕回滚（ops / 撤销 / 重做全部还原），再挂起复制，等
+        第二下的抬起触发 copy_requested。文字工具刚点开的空输入框、已选中文字
+        还在等双击窗口的改字请求都会先取消，不抢这次双击；已有文字的输入框内
+        双击由 QLineEdit 自己选词，不会走到画布这里。
         """
-        if event.button() == Qt.LeftButton and self._draft is None and self.tool != "step":
+        if event.button() == Qt.LeftButton and self._draft is None:
+            if self.tool == "step":
+                self._rollback_recent_step_if_matched(event.position())
             self._cancel_pending_text_edit()
             if self._text_edit is not None:
                 meta = self._text_meta or {}
@@ -1003,6 +1185,11 @@ class AnnotationCanvas(QWidget):
             self._press_img = self._to_image(self._press_widget)
             return
         self.mousePressEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802
+        if self._border_handler is not None:
+            self._border_handler("leave", event)
+        super().leaveEvent(event)
 
     def _commit(self, op: dict) -> None:
         self.doc.add(op)
@@ -1220,6 +1407,7 @@ class AnnotationCanvas(QWidget):
 
     # ------------------------------------------------------------- 历史
     def undo(self) -> None:
+        self._last_step_commit = None
         editing_existing = (self._text_edit is not None and self._text_meta is not None
                             and self._text_meta.get("op") is not None)
         self._cancel_pending_text_edit()
@@ -1243,6 +1431,7 @@ class AnnotationCanvas(QWidget):
         self.update()
 
     def redo(self) -> None:
+        self._last_step_commit = None
         editing_existing = (self._text_edit is not None and self._text_meta is not None
                             and self._text_meta.get("op") is not None)
         self._cancel_pending_text_edit()
@@ -1331,7 +1520,7 @@ class ScreenshotEditor(QWidget):
         frame.moveCenter(avail.center())
         self.move(max(avail.left(), frame.left()), max(avail.top(), frame.top()))
 
-        self._select_tool("rect")
+        self._select_tool("select")
         self._select_color(DEFAULT_COLOR)
         self._update_history_buttons()
 

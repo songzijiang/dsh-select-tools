@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from . import styles
 from .components import apply_shadow  # noqa: F401  (统一引入，便于后续扩展)
-from .screenshot_editor import AnnotationCanvas, AnnotationDocument, DEFAULT_COLOR, DEFAULT_WIDTH
+from .screenshot_editor import AnnotationCanvas, AnnotationDocument
 from .screenshot_toolbar import ScreenshotInlineToolbar
 from .utils import logger
 from .window_picker import window_rect_under_cursor
@@ -70,6 +70,95 @@ CHIP_GAP = 2
 #: 操作条的画面不动 —— 否则单击选区（双击的第一下）会闪一帧 1×1 的选区，
 #: 还会把原选区清掉，第二下就没有东西可复制。
 DRAG_THRESHOLD = 6
+
+#: 选区边框 / 四角调整热区（逻辑像素，边框内外各扩展此宽度）。
+RESIZE_MARGIN = 7
+#: 按下边框后位移超过此值才真正开始调整（留出点击 / 双击余量）。
+RESIZE_START_DISTANCE = 3
+#: 选择工具在空白处整体平移选区：位移超过此值才开始移动。比边框调整更保守
+#: （同选区外重新框选），避免双击复制时第一下的轻微手抖先把选区挪走。
+MOVE_START_DISTANCE = DRAG_THRESHOLD
+#: 拖动调整选区时的最小逻辑宽高。
+MIN_SELECTION_SIZE = 12
+
+_RESIZE_CURSORS: dict[str, Qt.CursorShape] = {
+    "n": Qt.SizeVerCursor,
+    "s": Qt.SizeVerCursor,
+    "w": Qt.SizeHorCursor,
+    "e": Qt.SizeHorCursor,
+    "nw": Qt.SizeFDiagCursor,
+    "se": Qt.SizeFDiagCursor,
+    "ne": Qt.SizeBDiagCursor,
+    "sw": Qt.SizeBDiagCursor,
+    "move": Qt.SizeAllCursor,
+}
+
+
+def selection_resize_edge(rect: QRect, point: QPoint, margin: int = RESIZE_MARGIN) -> str:
+    """命中选区四边 / 四角热区：返回 'n'|'s'|'w'|'e'|'nw'|'ne'|'sw'|'se'，没命中返回 ''。"""
+    if not rect.isValid() or rect.isEmpty():
+        return ""
+    x, y = point.x(), point.y()
+    if not rect.adjusted(-margin, -margin, margin, margin).contains(point):
+        return ""
+    # 小选区收缩内侧热区，给中心区域留出绘制 / 双击复制的空间。
+    in_x = min(margin, max(1, rect.width() // 4))
+    in_y = min(margin, max(1, rect.height() // 4))
+
+    near_w = (rect.left() - margin) <= x <= (rect.left() + in_x)
+    near_e = (rect.right() - in_x) <= x <= (rect.right() + margin)
+    if near_w and near_e:
+        near_w = abs(x - rect.left()) <= abs(x - rect.right())
+        near_e = not near_w
+
+    near_n = (rect.top() - margin) <= y <= (rect.top() + in_y)
+    near_s = (rect.bottom() - in_y) <= y <= (rect.bottom() + margin)
+    if near_n and near_s:
+        near_n = abs(y - rect.top()) <= abs(y - rect.bottom())
+        near_s = not near_n
+
+    vertical = "n" if near_n else ("s" if near_s else "")
+    horizontal = "w" if near_w else ("e" if near_e else "")
+    return vertical + horizontal
+
+
+def compute_moved_selection(start: QRect, dx: int, dy: int, bounds: QRect) -> QRect:
+    """整体平移选区：保持原宽高不变，夹在 bounds 内。"""
+    if not start.isValid() or start.isEmpty():
+        return QRect(start)
+    max_left = max(bounds.left(), bounds.right() - start.width() + 1)
+    max_top = max(bounds.top(), bounds.bottom() - start.height() + 1)
+    new_left = max(bounds.left(), min(start.left() + dx, max_left))
+    new_top = max(bounds.top(), min(start.top() + dy, max_top))
+    return QRect(new_left, new_top, start.width(), start.height())
+
+
+def compute_resized_selection(
+    start: QRect,
+    edge: str,
+    dx: int,
+    dy: int,
+    bounds: QRect,
+    min_size: int = MIN_SELECTION_SIZE,
+) -> QRect:
+    """按拖动方向计算新选区：对侧锚定、约束最小尺寸、夹在 bounds 内。"""
+    if edge == "move":
+        return compute_moved_selection(start, dx, dy, bounds)
+    left, top, right, bottom = start.left(), start.top(), start.right(), start.bottom()
+    min_w = min(min_size, max(1, start.width()))
+    min_h = min(min_size, max(1, start.height()))
+    span_x = max(0, min_w - 1)
+    span_y = max(0, min_h - 1)
+
+    if "w" in edge:
+        left = max(bounds.left(), min(left + dx, right - span_x))
+    if "e" in edge:
+        right = min(bounds.right(), max(right + dx, left + span_x))
+    if "n" in edge:
+        top = max(bounds.top(), min(top + dy, bottom - span_y))
+    if "s" in edge:
+        bottom = min(bounds.bottom(), max(bottom + dy, top + span_y))
+    return QRect(QPoint(left, top), QPoint(right, bottom))
 
 
 def virtual_screen_geometry(screens) -> QRect:
@@ -299,12 +388,17 @@ class ScreenshotOverlay(QWidget):
     cancelled = Signal()
     #: 取景本身就失败了（区别于"用户按 Esc 取消"）——控制器据此提示用户
     grab_failed = Signal()
+    #: 浮层真正显示 / 隐藏时翻转（抓屏前那 120ms 的等待由 app 自己的 preparing 标志管）。
+    #: app 用它把自家气泡 / Toast 收起来，别让它们盖在冻结画面之上或被打进底图。
+    active_changed = Signal(bool)
 
     def __init__(self, parent=None, *, window_picker=None, auto_edit: bool = True):
         super().__init__(parent)
         # 默认（0.9.1 起）：选好区域后在**同一块冻结浮层**里直接标注（类 Snipaste），
         # 不再弹出独立编辑窗口；auto_edit=False 保留旧的自绘操作条路径，仅用于旧回归。
         self._auto_edit = bool(auto_edit)
+        #: 是否已经把「浮层可见」报给控制器（showEvent / hideEvent 里翻一次，防重复）。
+        self._active = False
         #: 最近一次框选在屏幕上的全局逻辑矩形（浮层释放底图后仍可读，给贴图原位置用）。
         self.last_region = QRect()
         self.setWindowFlags(
@@ -362,6 +456,14 @@ class ScreenshotOverlay(QWidget):
         self._gif_timer = QTimer(self)
         self._gif_timer.setSingleShot(True)
         self._gif_timer.timeout.connect(self._emit_pending_gif)
+        #: 选区边框拖动状态（8 方向）：_resize_started 之前只是按下候选。
+        self._resizing = False
+        self._resize_started = False
+        self._resize_edge = ""
+        self._resize_origin = QPoint()
+        self._resize_pointer: QPoint | None = None
+        self._resize_start_rect = QRect()
+        self._resize_rect = QRect()
 
     @property
     def is_editing(self) -> bool:
@@ -371,6 +473,22 @@ class ScreenshotOverlay(QWidget):
     def cancel(self) -> None:
         """公开的取消入口（app 在编辑态再按 F1 时用）。"""
         self._cancel()
+
+    # ------------------------------------------------------------------ 显隐生命周期
+    def _set_active(self, active: bool) -> None:
+        active = bool(active)
+        if self._active == active:
+            return
+        self._active = active
+        self.active_changed.emit(active)
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._set_active(True)
+
+    def hideEvent(self, event):  # noqa: N802
+        super().hideEvent(event)
+        self._set_active(False)
 
     # ------------------------------------------------------------------ 启动
     def begin(self) -> bool:
@@ -406,6 +524,7 @@ class ScreenshotOverlay(QWidget):
         self._drag_started = False
         self._press_in_selection = False
         self._pending_double_copy = False
+        self._reset_resize_state()
         self._pressed_button = None
         self._hover_button = -1
         self._color_badge = ""
@@ -433,12 +552,17 @@ class ScreenshotOverlay(QWidget):
         self.update()
         return True
 
-    def begin_for_pin(self, global_rect: QRect, image: QImage) -> bool:
+    def begin_for_pin(self, global_rect: QRect, image: QImage, *,
+                      tool: str | None = None, color: str | None = None,
+                      width: int | None = None) -> bool:
         """单击桌面贴图：以这张贴图为选区，直接进入同一套内联标注工具栏。
 
         先按整个虚拟桌面抓一张底图，再把贴图原图（按它在屏幕上的几何）盖回选区，
         让画布拿到的是干净贴图（不含悬停边框 / ✕）。工具栏因此是可翻译、记录、
         绘图、加文字的完整三行版，而不是剪贴板图片的六按钮简版。
+
+        tool / color / width：从贴图旁轻量工具栏点某个标注工具进来时，直接带上
+        用户刚选的那一项（不传沿用默认的选择工具 / 默认颜色 / 默认线宽）。
         """
         if image is None or image.isNull():
             return False
@@ -457,7 +581,7 @@ class ScreenshotOverlay(QWidget):
                 painter.end()
             self._selection = visible
             self._current = visible.center()
-            if not self._enter_edit():
+            if not self._enter_edit(tool=tool, color=color, width=width):
                 self._cancel()
                 return False
         except Exception:
@@ -483,7 +607,7 @@ class ScreenshotOverlay(QWidget):
             self._paint_focus_region(painter, selection)
             if self._editing:
                 self._draw_edit_frame(painter, selection)
-            if not self._drag_started and not self._editing:
+            if not self._drag_started and not self._resize_started and not self._editing:
                 self._draw_buttons(painter, selection)
         elif (not self._selection.isValid() and self._hover_window_rect.isValid()
               and self._hover_window_rect.width() > 0):
@@ -525,6 +649,8 @@ class ScreenshotOverlay(QWidget):
         self._draw_corners(painter, frame)
 
     def _current_selection(self) -> QRect:
+        if self._resizing and self._resize_rect.isValid():
+            return QRect(self._resize_rect)
         if self._selecting and self._drag_started:
             return QRect(self._origin, self._current).normalized()
         return self._selection
@@ -881,12 +1007,19 @@ class ScreenshotOverlay(QWidget):
     def mousePressEvent(self, event):  # noqa: N802
         if event.button() != Qt.LeftButton:
             if event.button() == Qt.RightButton:
-                self._cancel()
+                if self._resizing:
+                    self._cancel_selection_resize(event.position().toPoint())
+                else:
+                    self._cancel()
             return
         position = event.position().toPoint()
         if self._editing:
             # 编辑态：选区内/工具栏上的鼠标由子控件（AnnotationCanvas / Toolbar）接收；
             # 落在选区外的按下只“挂起重新框选”，没真正拖开就抬手不销毁已有标注。
+            edge = self._selection_resize_edge(position)
+            if edge:
+                self._begin_selection_resize(position, edge)
+                return
             if not self._selection.contains(position):
                 self._selecting = True
                 self._drag_started = False
@@ -916,6 +1049,10 @@ class ScreenshotOverlay(QWidget):
                 # 刚弹出的操作条清掉、回到"重新框选"。
                 self._pressed_button = None
                 return
+        edge = self._selection_resize_edge(position)
+        if edge:
+            self._begin_selection_resize(position, edge)
+            return
         self._selecting = True
         self._drag_started = False
         self._pending_double_copy = False
@@ -938,6 +1075,10 @@ class ScreenshotOverlay(QWidget):
     def mouseMoveEvent(self, event):  # noqa: N802
         position = event.position().toPoint()
         self._current = position
+        if self._resizing:
+            self._update_selection_resize(position)
+            self.update()
+            return
         if self._selecting and not self._drag_started:
             dx = abs(position.x() - self._origin.x())
             dy = abs(position.y() - self._origin.y())
@@ -977,6 +1118,19 @@ class ScreenshotOverlay(QWidget):
                     self.setCursor(cursor)
             elif not self._selection.isValid():
                 self._sync_idle_cursor()
+        if not self._selecting and not self._resizing:
+            edge = self._selection_resize_edge(position)
+            if edge:
+                cursor = _RESIZE_CURSORS[edge]
+                if self.cursor().shape() != cursor:
+                    self.setCursor(cursor)
+            elif self._editing:
+                if self.cursor().shape() != Qt.ArrowCursor:
+                    self.setCursor(Qt.ArrowCursor)
+            elif not self._buttons and self._selection.isValid():
+                # 操作条还没重绘（刚调完选区 / 刚建选区）时离开边框也要还原十字。
+                if self.cursor().shape() != Qt.CrossCursor:
+                    self.setCursor(Qt.CrossCursor)
         self.update()
 
     def mouseReleaseEvent(self, event):  # noqa: N802
@@ -991,6 +1145,9 @@ class ScreenshotOverlay(QWidget):
             else:
                 self.setCursor(Qt.CrossCursor)  # 按住拖出去 = 取消，操作条留着
                 self.update()
+            return
+        if self._resizing:
+            self._finish_selection_resize(event.position().toPoint())
             return
         if not self._selecting:
             return
@@ -1007,6 +1164,13 @@ class ScreenshotOverlay(QWidget):
         self._selecting = False
         self._drag_started = False
         self._pending_double_copy = False
+        if not was_dragging and pending_copy and self._selection.isValid():
+            # 双击的第二下抬起：任何阶段（选区阶段 / 内联编辑 / 边框外侧热区都算）。
+            self._press_in_selection = False
+            self._hover_button = -1
+            self._press_window_rect = QRect()
+            self._finish("copy")
+            return
         if self._editing and not was_dragging:
             # 编辑态在选区外单击（没拖开）：保留当前选区、工具栏和已画的标注。
             self._current = release_position
@@ -1038,12 +1202,6 @@ class ScreenshotOverlay(QWidget):
                 self._refresh_hover_window()
                 self._sync_idle_cursor()
                 self.update()
-                return
-            if pending_copy and self._selection.isValid():
-                self._press_in_selection = False
-                self._hover_button = -1
-                self._press_window_rect = QRect()
-                self._finish("copy")
                 return
             if not self._press_in_selection:
                 self._selection = QRect()
@@ -1093,14 +1251,18 @@ class ScreenshotOverlay(QWidget):
         mouseMoveEvent）。这里确认双击点还在选区内、且没落在操作条上，然后只挂起
         _pending_double_copy，等 mouseReleaseEvent 里再走和「复制图片」按钮完全
         相同的 _finish("copy")（裁剪 → 隐藏浮层 → 写剪贴板 → "已复制截图"提示）。
-        选区外的双击仍按原逻辑重新框选，不复制旧图。
+        选区外的双击仍按原逻辑重新框选，不复制旧图；选区边框热区内（含边框
+        外侧那几个像素）仍算「截图上」的双击，照样复制。
         """
         position = event.position().toPoint()
         if event.button() == Qt.LeftButton:
-            on_bar = self._card_rect.contains(position) or any(
-                box.contains(position) for box, _label, _action in self._buttons
+            on_bar = self._is_on_toolbar(position)
+            near_border = bool(
+                self._selection.isValid()
+                and selection_resize_edge(self._selection, position)
             )
-            if not on_bar and self._selection.isValid() and self._selection.contains(position):
+            if (not self._resizing and not on_bar and self._selection.isValid()
+                    and (self._selection.contains(position) or near_border)):
                 self._selecting = True
                 self._drag_started = False
                 self._pending_double_copy = True
@@ -1116,6 +1278,12 @@ class ScreenshotOverlay(QWidget):
     def keyPressEvent(self, event):  # noqa: N802
         key = event.key()
         modifiers = event.modifiers()
+        if self._resizing:
+            # 正在拖选区边框：只响应 Esc（取消这次调整），其余快捷键一律不处理，
+            # 免得在旧选区坐标系上撤销 / 复制 / 导出。
+            if key == Qt.Key_Escape:
+                self._cancel_selection_resize()
+            return
         if self._editing and self._canvas is not None:
             # 内联文字输入框聚焦时，编辑键（Enter / Esc / Ctrl+C / Ctrl+Z）先归它；
             # 只有它没消费、冒泡上来的键才由浮层处理。
@@ -1166,6 +1334,7 @@ class ScreenshotOverlay(QWidget):
             self._drag_started = False
             self._press_in_selection = False
             self._pending_double_copy = False
+            self._reset_resize_state()
             self._pressed_button = None
             self._hover_button = -1
             self._hover_window_rect = QRect()
@@ -1182,19 +1351,321 @@ class ScreenshotOverlay(QWidget):
             super().keyPressEvent(event)
 
     # ------------------------------------------------------------------ 输出
-    def _crop(self) -> QPixmap | None:
-        if self._background is None or self._background.isNull() or not self._selection.isValid():
+    def _crop_rect(self, selection: QRect) -> QPixmap | None:
+        if self._background is None or self._background.isNull() or not selection.isValid():
             return None
         ratio = self._background.devicePixelRatio() or 1.0
         source = QRect(
-            int(self._selection.left() * ratio),
-            int(self._selection.top() * ratio),
-            max(1, int(self._selection.width() * ratio)),
-            max(1, int(self._selection.height() * ratio)),
+            int(selection.left() * ratio),
+            int(selection.top() * ratio),
+            max(1, int(selection.width() * ratio)),
+            max(1, int(selection.height() * ratio)),
         )
         cropped = self._background.copy(source)
         cropped.setDevicePixelRatio(1.0)
         return cropped
+
+    def _crop(self) -> QPixmap | None:
+        return self._crop_rect(self._selection)
+
+    # ------------------------------------------------------- 选区边框调整
+    def _reset_resize_state(self) -> None:
+        self._resizing = False
+        self._resize_started = False
+        self._resize_edge = ""
+        self._resize_origin = QPoint()
+        self._resize_pointer = None
+        self._resize_start_rect = QRect()
+        self._resize_rect = QRect()
+
+    def _is_on_toolbar(self, position: QPoint) -> bool:
+        """该点是否压在工具栏 / 旧操作条上（那些地方优先走按钮逻辑）。"""
+        if self._editing:
+            return bool(
+                self._toolbar is not None and self._toolbar.isVisible()
+                and self._toolbar.geometry().contains(position)
+            )
+        if self._card_rect.isValid() and self._card_rect.contains(position):
+            return True
+        return any(box.contains(position) for box, _label, _action in self._buttons)
+
+    def _resize_start_threshold(self) -> int:
+        return MOVE_START_DISTANCE if self._resize_edge == "move" else RESIZE_START_DISTANCE
+
+    def _selection_resize_edge(self, position: QPoint) -> str:
+        if not self._selection.isValid() or self._selecting or self._resizing:
+            return ""
+        if self._is_on_toolbar(position):
+            return ""
+        return selection_resize_edge(self._selection, position)
+
+    def _begin_selection_resize(self, position: QPoint, edge: str) -> None:
+        """按下选区边框 / 四角：挂起候选，位移超过阈值后才真正开始调整。"""
+        if self._editing and self._canvas is not None:
+            self._canvas.prepare_for_selection_resize()
+        self._resizing = True
+        self._resize_started = False
+        self._resize_edge = edge
+        self._resize_origin = QPoint(position)
+        self._resize_pointer = QPoint(position)
+        self._resize_start_rect = QRect(self._selection)
+        self._resize_rect = QRect(self._selection)
+        self._pending_double_copy = False
+        self._selecting = False
+        self._drag_started = False
+        self._pressed_button = None
+        cursor = _RESIZE_CURSORS.get(edge, Qt.SizeAllCursor)
+        self.setCursor(cursor)
+        if self._editing and self._canvas is not None:
+            self._canvas.setCursor(cursor)
+        self.update()
+
+    def _resize_preview_image(self, new_rect: QRect) -> QImage | None:
+        """拖动边框期间的预览：冻结背景裁出新范围，再把已标注缓存原位叠回去。"""
+        background = self._background
+        doc = self._doc
+        if background is None or background.isNull() or doc is None:
+            return None
+        ratio = float(background.devicePixelRatio() or 1.0)
+        source = QRect(
+            int(new_rect.left() * ratio),
+            int(new_rect.top() * ratio),
+            max(1, int(new_rect.width() * ratio)),
+            max(1, int(new_rect.height() * ratio)),
+        )
+        preview = background.copy(source).toImage().convertToFormat(
+            QImage.Format_ARGB32_Premultiplied
+        )
+        preview.setDevicePixelRatio(1.0)
+        if not doc.ops:
+            return preview
+        painter = QPainter(preview)
+        offset_x = int(self._resize_start_rect.left() * ratio) - source.x()
+        offset_y = int(self._resize_start_rect.top() * ratio) - source.y()
+        painter.drawImage(offset_x, offset_y, doc.cache)
+        painter.end()
+        return preview
+
+    def _update_selection_resize(self, position: QPoint) -> None:
+        if not self._resizing:
+            return
+        self._resize_pointer = QPoint(position)
+        dx = position.x() - self._resize_origin.x()
+        dy = position.y() - self._resize_origin.y()
+        if not self._resize_started:
+            if max(abs(dx), abs(dy)) < self._resize_start_threshold():
+                return
+            self._resize_started = True
+            self._pending_double_copy = False
+            if not self._editing:
+                # 旧操作条路径：调整期间收起按钮，松手后按新选区重画。
+                self._buttons = []
+                self._card_rect = QRect()
+                self._hover_button = -1
+        new_rect = compute_resized_selection(
+            self._resize_start_rect, self._resize_edge, dx, dy, self.rect()
+        )
+        if new_rect == self._resize_rect:
+            return
+        self._resize_rect = new_rect
+        if self._editing:
+            canvas = self._canvas
+            if canvas is not None and self._doc is not None:
+                canvas.setGeometry(new_rect)
+                canvas.set_crop_preview(self._resize_preview_image(new_rect))
+            # 工具栏贴着「正在拖的」选区走（_place_toolbar 会读 _current_selection）。
+            self._place_toolbar()
+        self.update()
+
+    def _apply_resized_selection(self, new_rect: QRect) -> QPixmap | None:
+        """编辑态收尾：换裁剪底图、平移标注与历史栈、同步画布几何和工具栏。
+
+        返回新裁剪的原图（供调用方在全部状态收尾完后 emit edit_started）；失败返回 None。
+        """
+        doc, canvas, background = self._doc, self._canvas, self._background
+        if doc is None or canvas is None or background is None or background.isNull():
+            return None
+        old_rect = QRect(self._selection)
+        pixmap = self._crop_rect(new_rect)
+        if pixmap is None or pixmap.isNull():
+            return None
+        ratio = float(background.devicePixelRatio() or 1.0)
+        # 与 _crop_rect 的取整方式一致：用整型像素原点之差，避免非整数 DPR 下累积误差。
+        dx = float(int(old_rect.left() * ratio) - int(new_rect.left() * ratio))
+        dy = float(int(old_rect.top() * ratio) - int(new_rect.top() * ratio))
+        self._selection = QRect(new_rect)
+        doc.rebase(pixmap.toImage(), dx, dy)
+        canvas.scale = new_rect.width() / max(1, doc.base.width())
+        canvas.setGeometry(new_rect)
+        canvas.set_crop_preview(None)
+        canvas.update()
+        self._place_toolbar()
+        if self._toolbar is not None:
+            self._toolbar.show()
+            self._toolbar.raise_()
+        self.update()
+        return pixmap
+
+    def _finish_selection_resize(self, position: QPoint) -> None:
+        if not self._resizing:
+            return
+        dx = position.x() - self._resize_origin.x()
+        dy = position.y() - self._resize_origin.y()
+        started = self._resize_started or max(abs(dx), abs(dy)) >= self._resize_start_threshold()
+        old_rect = QRect(self._selection)
+        final_rect = (
+            compute_resized_selection(
+                self._resize_start_rect, self._resize_edge, dx, dy, self.rect()
+            )
+            if started else QRect(old_rect)
+        )
+        self._reset_resize_state()
+        if self._editing:
+            canvas = self._canvas
+            if canvas is not None:
+                canvas.set_crop_preview(None)
+            applied_pixmap = None
+            if started and final_rect != old_rect:
+                applied_pixmap = self._apply_resized_selection(final_rect)
+            if applied_pixmap is None:
+                if canvas is not None:
+                    if canvas.geometry() != old_rect:
+                        canvas.setGeometry(old_rect)
+                    canvas.update()
+                self._place_toolbar()
+                if self._toolbar is not None:
+                    self._toolbar.show()
+                    self._toolbar.raise_()
+            self.setCursor(Qt.ArrowCursor)
+            if canvas is not None:
+                canvas.setFocus()
+            self.update()
+            self._sync_canvas_hover_cursor(position)
+            if applied_pixmap is not None:
+                # 选区变了 = 重新确认一次裁剪范围：等全部状态收尾后再静默刷新自动复制。
+                self.edit_started.emit(applied_pixmap)
+            return
+        if started and final_rect != old_rect:
+            self._selection = QRect(final_rect)
+            self._buttons = []
+            self._card_rect = QRect()
+            self._hover_button = -1
+        self.setCursor(Qt.CrossCursor)
+        self.update()
+
+    def _cancel_selection_resize(self, cursor_pos: QPoint | None = None) -> None:
+        """右键 / Esc 取消正在进行的选区边框调整，还原到拖动前的范围与预览。"""
+        if not self._resizing:
+            return
+        old_rect = QRect(self._selection)
+        last_pos = (
+            QPoint(cursor_pos) if cursor_pos is not None
+            else QPoint(self._resize_pointer if self._resize_pointer is not None
+                        else self._resize_origin)
+        )
+        self._reset_resize_state()
+        if self._editing:
+            canvas = self._canvas
+            if canvas is not None:
+                canvas.set_crop_preview(None)
+                if canvas.geometry() != old_rect:
+                    canvas.setGeometry(old_rect)
+                canvas.setFocus()
+                canvas.update()
+            self._place_toolbar()
+            if self._toolbar is not None:
+                self._toolbar.show()
+                self._toolbar.raise_()
+            self.setCursor(Qt.ArrowCursor)
+            if canvas is not None:
+                self._sync_canvas_hover_cursor(last_pos)
+        else:
+            self.setCursor(Qt.CrossCursor)
+        self.update()
+
+    def _sync_canvas_hover_cursor(
+        self, overlay_pos: QPoint, widget_pos: QPointF | None = None
+    ) -> None:
+        """按悬停位置更新画布光标：控制点 > 选区边框 > 选择工具空白处 > 默认工具光标。"""
+        canvas = self._canvas
+        if not self._editing or canvas is None or self._resizing or canvas.is_interaction_active():
+            return
+        if widget_pos is None:
+            widget_pos = QPointF(overlay_pos - canvas.pos())
+        if not canvas.rect().contains(widget_pos.toPoint()):
+            canvas.restore_tool_cursor()
+            return
+        if canvas.hits_selected_shape_handle(widget_pos):
+            canvas.restore_tool_cursor()
+            return
+        edge = self._selection_resize_edge(overlay_pos)
+        if edge:
+            cursor = _RESIZE_CURSORS[edge]
+        elif (canvas.tool == "select" and not self._is_on_toolbar(overlay_pos)
+              and not canvas.hits_annotation(widget_pos)):
+            cursor = Qt.SizeAllCursor
+        else:
+            canvas.restore_tool_cursor()
+            return
+        if canvas.cursor().shape() != cursor:
+            canvas.setCursor(cursor)
+
+    def _on_canvas_border_event(self, kind: str, event) -> bool:
+        """画布鼠标事件先过这里：命中选区边框就由浮层接管调整裁剪范围。"""
+        canvas = self._canvas
+        if not self._editing or canvas is None:
+            return False
+        if kind == "leave":
+            if not self._resizing:
+                canvas.restore_tool_cursor()
+            return False
+        widget_pos = event.position()
+        # 真实 Qt 事件优先用 scenePosition（相对顶层浮层，不随 canvas 实时移动 / 缩放而
+        # 失效：事件队列里可能残留按移动前几何算好的局部坐标）；FakeMouse 没有它时回退。
+        scene_position = getattr(event, "scenePosition", None)
+        if callable(scene_position):
+            overlay_pos = scene_position().toPoint()
+        else:
+            overlay_pos = canvas.pos() + widget_pos.toPoint()
+
+        if kind == "press":
+            if event.button() == Qt.RightButton and self._resizing:
+                self._cancel_selection_resize(overlay_pos)
+                return True
+            if event.button() != Qt.LeftButton:
+                return False
+            if self._resizing:
+                return True
+            if canvas.is_interaction_active():
+                return False
+            if canvas.hits_selected_shape_handle(widget_pos):
+                return False
+            edge = self._selection_resize_edge(overlay_pos)
+            if edge:
+                self._begin_selection_resize(overlay_pos, edge)
+                return True
+            if (not self._is_on_toolbar(overlay_pos)
+                    and canvas.can_start_selection_move(widget_pos)):
+                canvas.clear_selection()
+                self._begin_selection_resize(overlay_pos, "move")
+                return True
+            return False
+
+        if kind == "move":
+            if self._resizing:
+                self._update_selection_resize(overlay_pos)
+                return True
+            if canvas.is_interaction_active():
+                return False
+            self._sync_canvas_hover_cursor(overlay_pos, widget_pos)
+            return False
+
+        if kind == "release":
+            if self._resizing and event.button() == Qt.LeftButton:
+                self._finish_selection_resize(overlay_pos)
+                return True
+            return False
+        return False
 
     def _finish(self, action: str) -> None:
         if self._finishing:
@@ -1229,7 +1700,8 @@ class ScreenshotOverlay(QWidget):
         self.captured.emit(pixmap, action)
 
     # ------------------------------------------------------- 内联标注（0.9.1）
-    def _enter_edit(self) -> bool:
+    def _enter_edit(self, *, tool: str | None = None, color: str | None = None,
+                    width: int | None = None) -> bool:
         """选好区域后留在同一块冻结浮层里直接标注，不再打开独立编辑窗口。"""
         if self._editing:
             return True
@@ -1245,6 +1717,13 @@ class ScreenshotOverlay(QWidget):
             canvas.copy_requested.connect(lambda: self._finish("copy"))
             canvas.changed.connect(self._on_annotation_changed)
             canvas.style_sync.connect(self._sync_inline_style)
+            canvas.set_border_handler(self._on_canvas_border_event)
+            if tool:
+                canvas.set_tool(str(tool))
+            if color:
+                canvas.set_color(str(color))
+            if width is not None:
+                canvas.set_width(int(width))
             toolbar = ScreenshotInlineToolbar(self)
             toolbar.action_triggered.connect(self._on_inline_action)
             toolbar.tool_selected.connect(self._on_inline_tool)
@@ -1272,6 +1751,7 @@ class ScreenshotOverlay(QWidget):
         self._selecting = False
         self._drag_started = False
         self._pending_double_copy = False
+        self._reset_resize_state()
         self._press_in_selection = False
         self._color_badge = ""
 
@@ -1281,8 +1761,8 @@ class ScreenshotOverlay(QWidget):
         self._editing = True
         self._finishing = False
         toolbar.select_tool(canvas.tool)
-        toolbar.select_color(DEFAULT_COLOR, emit=False)
-        toolbar.set_width(DEFAULT_WIDTH)
+        toolbar.select_color(canvas.color, emit=False)
+        toolbar.set_width(canvas.width_value)
         toolbar.set_history(bool(doc.ops), bool(doc.redo_stack))
         self._place_toolbar()
         canvas.show()
@@ -1309,6 +1789,8 @@ class ScreenshotOverlay(QWidget):
         self._editing = False
         if canvas is not None:
             try:
+                canvas.set_border_handler(None)
+                canvas.set_crop_preview(None)
                 canvas.cancel_text()
             except Exception:
                 logger.debug("清理内联文字输入框失败", exc_info=True)
@@ -1323,12 +1805,14 @@ class ScreenshotOverlay(QWidget):
         self._buttons = []
         self._pressed_button = None
         self._hover_button = -1
+        self._reset_resize_state()
         self.setCursor(Qt.CrossCursor)
 
     def _place_toolbar(self) -> None:
         """贴着选区放两行工具栏：下方 → 上方 → 屏幕内；始终落在当前屏幕可用区内。"""
         toolbar = self._toolbar
-        if toolbar is None or not self._selection.isValid():
+        selection = self._current_selection() if self._resizing else self._selection
+        if toolbar is None or not selection.isValid():
             return
         # 跨屏选区：挑与选区重叠面积最大的那块屏，用它的统一坐标可用区放工具栏。
         # 不能用 QScreen.screenAt(选区中心)：物理/逻辑屏间可能有缝隙。
@@ -1336,7 +1820,7 @@ class ScreenshotOverlay(QWidget):
         best_avail = None
         best_area = 0
         for _screen, local_rect, avail_rect in (getattr(self, "_screen_layout", []) or []):
-            overlap = QRect(local_rect).intersected(self._selection)
+            overlap = QRect(local_rect).intersected(selection)
             area = overlap.width() * overlap.height() if overlap.isValid() and not overlap.isEmpty() else 0
             if area > best_area:
                 best_area = area
@@ -1348,7 +1832,6 @@ class ScreenshotOverlay(QWidget):
         pad = 8
         size = toolbar.fit_width(max(240, avail.width() - pad * 2))
         width, height = size.width(), size.height()
-        selection = self._selection
         x = selection.left()
         y = selection.bottom() + 1 + pad
         min_x = avail.left() + pad
@@ -1388,6 +1871,8 @@ class ScreenshotOverlay(QWidget):
     def _on_inline_tool(self, tool: str) -> None:
         if self._canvas is None:
             return
+        if self._resizing:
+            self._cancel_selection_resize()
         self._canvas.set_tool(tool)
         if self._toolbar is not None:
             self._toolbar.select_tool(tool)
@@ -1424,6 +1909,8 @@ class ScreenshotOverlay(QWidget):
         if self._canvas is None or self._doc is None:
             self._cancel()
             return
+        if self._resizing:
+            self._cancel_selection_resize()
         self._finishing = True
         if action == "gif":
             # GIF 不合成标注图：不花 4K 全屏下几十 MB 的内存，也不用提交文字框。
@@ -1484,6 +1971,7 @@ class ScreenshotOverlay(QWidget):
         self._drag_started = False
         self._press_in_selection = False
         self._pending_double_copy = False
+        self._reset_resize_state()
         self._pressed_button = None
         self._hover_button = -1
         self._color_badge = ""

@@ -22,6 +22,9 @@ mouse_event("release")。之前只在后者里收起浮窗，于是工具栏弹�
   5. 前台离开原窗口且不回来 -> 阈值到点后收起；
   6. 前台在阈值内回到原窗口 -> 取消收起（弹窗抢焦点后又关掉的情形）；
   7. 真实判据：前台是别的窗口（≠ 原窗口）-> 不算"原程序回来了"。
+  8. 已排上延迟收起后，前台变回我们自己的结果窗 -> 取消；到点也不收；
+  9. 同一程序的另一个顶层窗口（PID 相同）-> 不算离开了原程序；
+ 10. 用户点进结果窗 / 开始朗读 -> 取消已经排上的延迟收起。
 
 运行：python tools/click_outside_gesture_test.py
 """
@@ -40,8 +43,9 @@ try:
 except Exception:
     pass
 
-from PySide6.QtCore import QPoint, QTimer  # noqa: E402
+from PySide6.QtCore import QPoint, QTimer, Qt  # noqa: E402
 from PySide6.QtGui import QCursor  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from src import textcapture  # noqa: E402
@@ -178,12 +182,82 @@ def main() -> int:
 
         real_foreground = controller._foreign_foreground()
         if real_foreground:
+            saved_origin_pid = controller._origin_pid
             controller._origin_hwnd = 0xDEADBEEF   # 一个永远不可能是前台的句柄
-            returned = controller._foreground_returned()
-            check("真机前台（不是记录的原窗口）-> 同样不算回来",
-                  not returned, f"前台={hex(real_foreground)} returned={returned}")
+            controller._origin_pid = 0xFFFFFFF      # 与真机前台的进程也对不上
+            left = controller._foreground_left_origin()
+            controller._origin_pid = saved_origin_pid
+            check("真机前台（原 HWND 与 PID 都对不上）-> 才算离开",
+                  left, f"前台={hex(real_foreground)} left={left}")
         else:
             print("  SKIP  真机前台是本进程窗口，没有可用的对照", flush=True)
+
+        print("8. 排期后用户点进/回到结果窗（前台=我们自己的窗口）", flush=True)
+        panel = controller.panel
+        panel.present("translate", source="测试原文")
+        app.processEvents()
+        check("结果窗已弹出", panel.isVisible(), f"visible={panel.isVisible()}")
+        saved_origin, saved_origin_pid = controller._origin_hwnd, controller._origin_pid
+        controller._origin_hwnd, controller._origin_pid = 0x111100, 4242
+        controller._toolbar_shown_at -= 5.0
+        controller._foreign_foreground = lambda: 0x222200   # 外进程窗口：先排一个延迟收起
+        controller._check_foreground()
+        scheduled = controller._dismiss_deadline > 0
+        # 刷新轮询：前台回到我们自己的窗口（用户点进结果窗）-> 立即取消这次排期
+        controller._foreign_foreground = lambda: 0
+        controller._check_foreground()
+        cancelled = controller._dismiss_deadline <= 0
+        check("前台变回我们的窗口 -> 取消已排上的收起、结果窗仍在",
+              scheduled and cancelled and panel.isVisible(),
+              f"scheduled={scheduled} cancelled={cancelled} visible={panel.isVisible()}")
+        # 即使 deadline 已经到点（用户随后点进窗内），只要前台是我们就不能收
+        controller._foreign_foreground = lambda: 0x222200
+        controller._check_foreground()
+        controller._foreign_foreground = lambda: 0
+        force_dismiss_deadline()
+        check("到点时前台是我们的结果窗 -> 结果窗不被收起",
+              panel.isVisible() and controller._dismiss_deadline <= 0,
+              f"visible={panel.isVisible()} 延迟={controller._dismiss_deadline > 0}")
+        controller._foreign_foreground = real_foreign_foreground
+
+        print("9. 同一程序换了另一个顶层窗口（PID 相同）不算离开", flush=True)
+        real_window_pid = controller._window_pid
+        controller._window_pid = lambda hwnd: 4242 if hwnd == 0x222200 else 9001
+        controller._foreign_foreground = lambda: 0x222200
+        same_app_left = controller._foreground_left_origin()
+        controller._foreign_foreground = lambda: 0x333300
+        other_app_left = controller._foreground_left_origin()
+        controller._window_pid = real_window_pid
+        controller._foreign_foreground = real_foreign_foreground
+        check("同一 PID 的另一个窗口 -> 不算离开；别的 PID -> 才算离开",
+              (not same_app_left) and other_app_left,
+              f"same_app_left={same_app_left} other_app_left={other_app_left}")
+
+        print("10. 用户点进结果窗 / 开始朗读 -> 取消已排上的收起", flush=True)
+        controller._origin_hwnd, controller._origin_pid = 0x111100, 4242
+        controller._foreign_foreground = lambda: 0x222200
+        controller._check_foreground()
+        scheduled = controller._dismiss_deadline > 0
+        QTest.mousePress(panel, Qt.LeftButton, pos=QPoint(10, 10))
+        app.processEvents()
+        QTest.mouseRelease(panel, Qt.LeftButton, pos=QPoint(10, 10))
+        app.processEvents()
+        clicked_cancelled = controller._dismiss_deadline <= 0
+        controller._foreign_foreground = lambda: 0x222200
+        controller._check_foreground()
+        scheduled2 = controller._dismiss_deadline > 0
+        controller._on_reading_changed(True)
+        app.processEvents()
+        reading_cancelled = controller._dismiss_deadline <= 0
+        controller._on_reading_changed(False)
+        controller._foreign_foreground = real_foreign_foreground
+        controller._origin_hwnd, controller._origin_pid = saved_origin, saved_origin_pid
+        panel.close_panel()
+        app.processEvents()
+        check("点进结果窗 -> 取消排期", scheduled and clicked_cancelled,
+              f"scheduled={scheduled} cancelled={clicked_cancelled}")
+        check("开始朗读 -> 取消排期", scheduled2 and reading_cancelled,
+              f"scheduled={scheduled2} cancelled={reading_cancelled}")
 
         report()
 

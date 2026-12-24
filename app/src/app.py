@@ -38,7 +38,8 @@ from .panel import ResultPanel
 from .pin_window import PinManager
 from .records import RecordsWindow
 from .screenshot import ScreenshotOverlay
-from .screenshot_editor import ScreenshotEditor
+from .screenshot_editor import DEFAULT_COLOR, DEFAULT_WIDTH, ScreenshotEditor
+from .screenshot_toolbar import PinActionBar
 from .settings_view import SettingsWindow
 from .subtitles import RealtimeSubtitles
 from .speech import SpeechService
@@ -101,6 +102,10 @@ SINGLE_CLICK_DELAY_MS = 460
 #: 此时目标程序多半还没把内容写进剪贴板（写完前读会读到旧内容或空）。
 COPY_POPUP_DELAY_MS = 200
 
+#: 贴图旁的工具栏被点掉后，等 DWM 把它从合成里去掉再抓屏 / 录 GIF（毫秒）。
+#: 同截图重进与 GIF 编辑延迟：0ms 立刻抓会把工具栏残影冻进底图或首帧。
+PIN_BAR_CAPTURE_DELAY_MS = 80
+
 
 class Toast(FloatingWindow):
     """轻量提示气泡。"""
@@ -120,8 +125,20 @@ class Toast(FloatingWindow):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
+        #: 截图浮层（含抓屏前等待期）显示期间压住所有 Toast：既是自家 topmost 弹层，
+        #: 又会被抓进冻结底图，所以干脆不显示；暂停期间的新提示直接丢弃不补发。
+        self._suppressed = False
+
+    def set_suppressed(self, suppressed: bool) -> None:
+        """截图期间收起 Toast 并忽略期间新来的提示；解除后由后续弹出自然恢复。"""
+        self._suppressed = bool(suppressed)
+        if self._suppressed:
+            self._timer.stop()
+            self.hide()
 
     def pop(self, message: str, point: QPoint | None = None, duration: int = 1800) -> None:
+        if self._suppressed:
+            return
         self.label.setText(message)
         self.adjustSize()
         anchor = point or QCursor.pos()
@@ -228,6 +245,13 @@ class SelectionToolsApp(QObject):
         self._clip_ignore_until = 0.0
         #: 键盘钩子刚触发复制弹窗的时刻：同一张图的剪贴板轮询不要重复弹
         self._copy_popup_at = 0.0
+        #: 截图抓屏等待期（F1 的 120ms / 贴图标注的 80ms）：先把自家的气泡和 Toast 收起来，
+        #: 免得它们被抓进冻结底图；浮层真正显示后改由 overlay.active_changed 维持抑制。
+        #: 两路可能交错（贴图标注的 80ms 内改按 F1 / 连点两次标注工具），所以分开记：
+        #: 每路到点只清自己那一份，不能把另一路还没到点的抑制提前解除。
+        self._f1_preparing = False
+        self._pin_preparing_seq: int | None = None
+        self._overlay_active = False
 
         # ---------------- 界面
         # 「记录」的三个落点（待办 / 日历 / 收藏）属于本插件自己（lib/hub/），
@@ -257,8 +281,15 @@ class SelectionToolsApp(QObject):
         self._editor: ScreenshotEditor | None = None
         # 桌面贴图（Pin）与选区 GIF 录制
         self.pin_manager = PinManager(self)
+        # 单击贴图时贴在它旁边的轻量工具栏（不抓屏、不盖住贴图）
+        self.pin_toolbar = PinActionBar()
+        self._pin_toolbar_pin_id: str | None = None
+        self._pin_bar_color = DEFAULT_COLOR
+        self._pin_bar_width = DEFAULT_WIDTH
+        #: 贴图工具栏触发的延迟进画布 / GIF 的令牌：期间又操作了别的就作废旧回调。
+        self._pin_launch_seq = 0
         self.gif_recorder = GifRecorder(self.cfg, self)
-        # 实时翻译字幕（F3）：系统声 / 麦克风 → DeepSeek ASR → 底部中英双语字幕。
+        # 实时翻译字幕（默认 F3）：系统声 / 麦克风 → DeepSeek ASR → 底部中英双语字幕。
         self.subtitles = RealtimeSubtitles(self.cfg, self)
         self.subtitles.failed.connect(lambda message: self.toast.pop(message, duration=3000))
         # 朗读（2026-12-10）：Edge 在线语音，按内容自动选语言与音色（见 src/speech.py）。
@@ -568,12 +599,21 @@ class SelectionToolsApp(QObject):
         self.overlay.grab_failed.connect(self._on_grab_failed)
         self.overlay.gif_requested.connect(self.start_gif_recording)
         self.overlay.edit_started.connect(self._on_overlay_edit_started)
+        self.overlay.active_changed.connect(self._on_overlay_active_changed)
         self.gif_recorder.finished.connect(self._on_gif_finished)
         self.gif_recorder.state_changed.connect(self._on_gif_state_changed)
         self.gif_recorder.failed.connect(lambda message: self.toast.pop(message, duration=3200))
         self.pin_manager.notice.connect(lambda message: self.toast.pop(message, duration=1600))
         self.pin_manager.image_copied.connect(self._on_pin_image_copied)
         self.pin_manager.pin_selected.connect(self._on_pin_selected)
+        self.pin_manager.pin_geometry_changed.connect(self._on_pin_geometry_changed)
+        self.pin_manager.pin_menu_requested.connect(self._on_pin_menu_requested)
+        self.pin_manager.pin_removed.connect(self._on_pin_removed)
+        self.pin_manager.pin_annotate_requested.connect(self._on_pin_annotate_requested)
+        self.pin_toolbar.action_triggered.connect(self._on_pin_toolbar_action)
+        self.pin_toolbar.tool_selected.connect(self._on_pin_toolbar_tool)
+        self.pin_toolbar.color_selected.connect(self._on_pin_bar_color_selected)
+        self.pin_toolbar.width_changed.connect(self._on_pin_bar_width_changed)
 
         self.tray.screenshot.connect(self.start_screenshot)
         self.tray.translate_selection.connect(self.translate_selection)
@@ -607,10 +647,11 @@ class SelectionToolsApp(QObject):
             [
                 ("screenshot", str(self.cfg.get("hotkey", "f1"))),
                 ("translate_selection", str(self.cfg.get("translate_hotkey", "ctrl+alt+t"))),
-                ("pin_clipboard", str(self.cfg.get("pin_hotkey", "f2") or "f2")),
-                ("subtitles", str(self.cfg.get("subtitle_hotkey", "f3") or "f3")),
+                ("pin_clipboard", str(self.cfg.get("pin_hotkey", config.DEFAULTS["pin_hotkey"]) or config.DEFAULTS["pin_hotkey"])),
+                ("subtitles", str(self.cfg.get("subtitle_hotkey", config.DEFAULTS["subtitle_hotkey"]) or config.DEFAULTS["subtitle_hotkey"])),
             ]
         )
+        self._sync_subtitle_hotkey_label()
         ok = self.hooks.start()
         if not ok:
             reasons = "；".join(self.hooks.failed_reasons) or "未知原因"
@@ -619,6 +660,16 @@ class SelectionToolsApp(QObject):
                 1200,
                 lambda: self._notify("全局钩子启动失败", f"{reasons}；划词与快捷键可能不可用。", 9),
             )
+
+    def _sync_subtitle_hotkey_label(self) -> None:
+        """字幕窗按钮显示实际注册成功的热键，不显示被拒绝的配置值。"""
+        spec = next((spec for name, spec in self.hooks._hotkeys if name == "subtitles"), None)
+        if not spec:
+            self.subtitles.set_stop_hotkey("")
+            return
+        parts = [key for key in ("ctrl", "alt", "shift", "win") if spec.get(key)]
+        parts.append(str(spec.get("key") or ""))
+        self.subtitles.set_stop_hotkey("+".join(parts))
 
     # ------------------------------------------------------------------ 主题
     def apply_theme(self, save: bool = True) -> None:
@@ -633,6 +684,7 @@ class SelectionToolsApp(QObject):
         for window in (
             self.toolbar, self.panel, self.records_window,
             self.settings_window, self.hub_window, self.notes_window, self.toast, self.overlay,
+            self.pin_toolbar,
             self.desk_widget,
             self.subtitles.window,
             # 悬浮球（ChatBall 是球 + 面板的组合体，不是 QWidget；它两个都刷）
@@ -923,6 +975,9 @@ class SelectionToolsApp(QObject):
         editor = getattr(self, "_editor", None)
         if editor is not None:
             windows.append(editor)
+        pin_toolbar = getattr(self, "pin_toolbar", None)
+        if pin_toolbar is not None:
+            windows.append(pin_toolbar)
         return windows
 
     def _own_window_at(self, point: QPoint) -> bool:
@@ -967,6 +1022,25 @@ class SelectionToolsApp(QObject):
         """
         if self._quitting:
             return super().eventFilter(obj, event)
+        # 用户已经动手操作我们的工具栏/结果窗（点按钮、滚结果、按键），就别再执行
+        # 之前排好的自动收起：前台监视器会误把"同一程序换了另一个顶层窗口"当成切走，
+        # 已排上的 1.6 秒 deadline 又不会因为点回自己的窗而取消，到点就把正在看的
+        # 结果窗关掉（连正在朗读的结果也一起停）。这里收到本进程窗口的交互就撤销它。
+        if self._dismiss_deadline and event.type() in (
+                QEvent.MouseButtonPress, QEvent.Wheel, QEvent.KeyPress):
+            widget = obj if isinstance(obj, QWidget) else None
+            try:
+                window = widget.window() if widget is not None else None
+            except Exception:
+                window = None
+            if window is self.panel or window is self.toolbar:
+                self._cancel_dismiss()
+        if event.type() == QEvent.KeyPress and self.pin_toolbar.isVisible():
+            # 贴图旁的工具栏开着时，第一次 Esc 只收起它（不删贴图、也不劫持别的程序的 Esc：
+            # 这里只会收到本进程窗口的按键）。再按一次 Esc 才轮到贴图自己的关闭语义。
+            if event.key() == Qt.Key_Escape:
+                self._hide_pin_toolbar()
+                return True
         if event.type() == QEvent.MouseButtonPress:
             if self._in_click_handler:
                 self._click_reentry_blocked += 1
@@ -978,6 +1052,16 @@ class SelectionToolsApp(QObject):
                 if not self._widget_is_own_float(obj):
                     self._close_floating_on_click(event.globalPosition().toPoint(),
                                                   source="event")
+                elif self.pin_toolbar.isVisible():
+                    # 点到自己的别的窗口（设置 / 记录 / 悬浮球 / 桌面小组件…）时也收起
+                    # 贴图工具栏；点它自己或它所属的那张贴图（用于再点一次收起 /
+                    # 双击关闭）则保留，交给对应信号处理。
+                    widget = obj if isinstance(obj, QWidget) else None
+                    window = widget.window() if widget is not None else None
+                    pin_id = self._pin_toolbar_pin_id
+                    current = self.pin_manager.get(pin_id) if pin_id else None
+                    if window is not self.pin_toolbar and window is not current:
+                        self._hide_pin_toolbar()
             except Exception:
                 logger.warning("外部点击处理失败", exc_info=True)
             finally:
@@ -1086,6 +1170,9 @@ class SelectionToolsApp(QObject):
             self._dismissed_by_click = True
             self.toolbar.hide_toolbar()
             acted = True
+        if self.pin_toolbar.isVisible():
+            self._hide_pin_toolbar()
+            acted = True
         # 钉住的结果窗口是有意保留的，不自动关闭
         if self.panel.isVisible() and not self.panel.pinned:
             self.panel.close_panel()
@@ -1095,10 +1182,11 @@ class SelectionToolsApp(QObject):
     def _schedule_dismiss(self, include_panel: bool = True) -> None:
         """安排一次"延迟收起"：到点再看前台回没回来。
 
-        只有前台监听那条路径会用到它（点外部是立刻收）。取消的判据只有一条：
-        **用户原来那个窗口又回到了前台**（见 _foreground_returned）—— 这正好覆盖
-        "弹窗抢焦点 → 弹窗关掉 → 原窗口回来"的全过程；真的切去别的程序
-        （Alt+Tab、点任务栏）时原窗口不会回来，到点照旧收起。
+        只有前台监听那条路径会用到它（点外部是立刻收）。取消的判据是前台不再属于
+        "别的程序"：用户回到原程序（同一 PID 的窗口也算），或者点进/开始操作我们的
+        浮窗（点按钮、滚结果、开始朗读，见 eventFilter 与 _on_reading_changed）——
+        这覆盖"弹窗抢焦点 → 弹窗关掉 → 原窗口回来"和"用户点回结果窗继续看"的全过程；
+        真的切去别的程序（Alt+Tab、点任务栏）时原程序不回来，到点照旧收起。
         """
         self._dismiss_include_panel = self._dismiss_include_panel or include_panel
         self._dismiss_deadline = time.time() + DISMISS_DELAY_MS / 1000.0
@@ -1125,12 +1213,24 @@ class SelectionToolsApp(QObject):
 
         浮窗都是"弹出时不抢焦点"的，所以这一刻前台仍是用户正用着的那个窗口。若此刻
         前台已经是我们自己（例如从工具栏点出来的结果窗口），就保留上一次记下的那个
-        —— 那才是"原来的程序"。
+        —— 那才是"原来的程序"；同时记下它的进程号，同一程序换了个顶层窗口不算切走。
         """
         hwnd = self._foreign_foreground()
         if hwnd:
             self._origin_hwnd = hwnd
+            self._origin_pid = self._window_pid(hwnd)
             logger.debug("记住原程序窗口 hwnd=0x%X", hwnd)
+
+    def _window_pid(self, hwnd: int) -> int:
+        """窗口句柄所属进程；读不出来返回 0。"""
+        if not hwnd:
+            return 0
+        try:
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+            return int(pid.value)
+        except Exception:
+            return 0
 
     def _foreground_left_origin(self) -> bool:
         """前台是不是已经离开了用户原来那个窗口（弹窗抢焦点 / 切到别的程序）。"""
@@ -1141,13 +1241,17 @@ class SelectionToolsApp(QObject):
         if not self._origin_hwnd:
             # 不知道原窗口是谁：按"离开了"处理（宁可收起，也不要让浮窗赖在屏幕上）
             return True
-        return current != self._origin_hwnd
+        if current == self._origin_hwnd:
+            return False
+        # 同一个程序的另一个顶层窗口（主窗旁边弹的浮窗、浏览器另开的窗口等）不算切走。
+        # 只比 HWND 会把这些误判成"离开了原窗口"，结果阅读中的翻译窗被提前收起。
+        if self._origin_pid and self._window_pid(current) == self._origin_pid:
+            return False
+        return True
 
     def _foreground_returned(self) -> bool:
-        """用户原来那个窗口是否又回到了前台。"""
-        if not self._origin_hwnd:
-            return False
-        return self._foreign_foreground() == self._origin_hwnd
+        """前台是否回到了用户原来那个程序（或我们自己的浮窗）—— 即不再是"别的程序"。"""
+        return not self._foreground_left_origin()
 
     def _cancel_dismiss(self) -> None:
         self._dismiss_deadline = 0.0
@@ -1158,13 +1262,16 @@ class SelectionToolsApp(QObject):
         self._dismiss_deadline = 0.0
         include_panel = self._dismiss_include_panel
         self._dismiss_include_panel = False
-        if self._foreground_returned():
-            logger.info("原窗口已回到前台，取消这次收起")
+        if not self._foreground_left_origin():
+            logger.info("前台已不是别的程序（回到原窗口或我们的浮窗），取消这次收起")
             return
         if self.toolbar.isVisible():
             logger.info("延迟收起划词工具栏（原窗口一直没回到前台）")
             self.toolbar.hide_toolbar()
+        if self.pin_toolbar.isVisible():
+            self._hide_pin_toolbar()
         if include_panel and self.panel.isVisible() and not self.panel.pinned:
+            logger.info("延迟收起结果窗口（原程序一直没回到前台）")
             self.panel.close_panel()
 
     @staticmethod
@@ -1185,15 +1292,18 @@ class SelectionToolsApp(QObject):
         补全列表……），那些窗口会立刻抢走前台。所以这里改成"宽限 + 持续"：
           · 弹出时记下那一刻的前台窗口（`_origin_hwnd`，即"用户原来的程序"）；
           · 弹出后 GRACE_SECONDS 秒内完全不判定；
-          · 之后每 FOREGROUND_POLL_MS 毫秒问一次：前台还停在原窗口（或我们自己）
-            就什么都不做；变成别的窗口了，才等 DISMISS_DELAY_MS 毫秒复核，
-            原窗口回来了就取消，回不来才真的收起。
+          · 之后每 FOREGROUND_POLL_MS 毫秒问一次：前台还停在原窗口、同一 PID
+            的另一个窗口、或我们自己，就什么都不做；变成别的程序的窗口了，才等
+            DISMISS_DELAY_MS 毫秒复核，回到原程序（或用户主动操作了我们的浮窗）
+            就取消，回不来才真的收起。
 
         判据必须是"前台是不是**原来那个窗口**"，不能是"前台是不是我们"：浮窗不抢
         焦点，前台一直就不是我们，照后者判会每轮都"安排收起 → 下轮又取消"，
-        工具栏永远收不起来（这正是"点别处/切走了工具栏不消失"的原因）。
+        工具栏永远收不起来（这正是"点别处/切走了工具栏不消失"的原因）。反过来，
+        只比 HWND 会把同一程序的其他顶层窗口误判成切走，所以这里按 (HWND 或 PID) 比。
         """
         self._origin_hwnd = 0
+        self._origin_pid = 0
         self._toolbar_shown_at = 0.0
         self._dismiss_deadline = 0.0
         self._dismiss_include_panel = False
@@ -1227,7 +1337,8 @@ class SelectionToolsApp(QObject):
             self._focus_timer.start()
 
     def _check_foreground(self) -> None:
-        has_floating = self.toolbar.isVisible() or (self.panel.isVisible() and not self.panel.pinned)
+        has_floating = (self.toolbar.isVisible() or self.pin_toolbar.isVisible()
+                        or (self.panel.isVisible() and not self.panel.pinned))
         if not has_floating:
             # 没浮窗时就别白跑了
             self._cancel_dismiss()
@@ -1237,8 +1348,8 @@ class SelectionToolsApp(QObject):
             # 已排好"延迟收起"：到点执行；原窗口回来了就取消
             if time.time() >= self._dismiss_deadline:
                 self._run_dismiss()
-            elif self._foreground_returned():
-                logger.info("原窗口回到前台，取消已安排的收起")
+            elif not self._foreground_left_origin():
+                logger.info("前台已不是别的程序（回到原窗口或我们的浮窗），取消已安排的收起")
                 self._cancel_dismiss()
             return
         if time.time() - self._toolbar_shown_at < GRACE_SECONDS:
@@ -1540,7 +1651,7 @@ class SelectionToolsApp(QObject):
             self.subtitles.toggle()
 
     def pin_clipboard_image(self) -> bool:
-        """F2：把当前剪贴板里的图片钉在桌面（居中，按屏大小自适应）。"""
+        """默认 F4：把当前剪贴板里的图片钉在桌面（居中，按屏大小自适应）。"""
         try:
             image = QApplication.clipboard().image()
         except Exception:
@@ -1557,7 +1668,7 @@ class SelectionToolsApp(QObject):
             logger.warning("把剪贴板图片钉到桌面失败：%s", exc, exc_info=True)
             self.toast.pop("钉到桌面失败（见日志）", duration=2200)
             return False
-        logger.info("F2：剪贴板图片已钉到桌面 %sx%s (%s)", image.width(), image.height(), pin.pin_id)
+        logger.info("剪贴板图片已钉到桌面 %sx%s (%s)", image.width(), image.height(), pin.pin_id)
         self.toast.pop("已把剪贴板图片钉在桌面", duration=1500)
         return True
 
@@ -1567,8 +1678,13 @@ class SelectionToolsApp(QObject):
             # F1 永远有反应：不论在选区阶段还是内联标注阶段，按 F1 都取消当前这次、
             # 等旧浮层从 DWM 合成里消失后再重新抓屏（不把旧遮罩录进新底图）。
             logger.info("重新截图：取消当前截图状态")
+            # 取消会让浮层 hideEvent 解除抑制；置 preparing 让抑制延续到重新抓屏之后，
+            # 否则中间 120ms 里冒出来的气泡会被抓进新底图。
+            self._f1_preparing = True
+            self._sync_overlay_popup_suppression()
             self.overlay.cancel()
             self.toolbar.hide_toolbar()
+            self._hide_pin_toolbar()
             self.panel.hide()
             self._begin_overlay_timer.start(120)
             return
@@ -1596,24 +1712,68 @@ class SelectionToolsApp(QObject):
             except Exception:
                 logger.debug("关闭旧截图编辑器失败", exc_info=True)
         self.toolbar.hide_toolbar()
+        self._hide_pin_toolbar()
         self.panel.hide()
+        # 抓屏前先把自家的气泡 / Toast 收走并压住，免得它们被冻进新底图。
+        self._f1_preparing = True
+        self._sync_overlay_popup_suppression()
         self._begin_overlay_timer.start(120)
+
+    # ------------------------------------------------ 截图期间压住自家弹层（气泡 / Toast）
+    @property
+    def _overlay_preparing(self) -> bool:
+        """是否处于抓屏等待期（F1 或贴图标注任一路上还有一次抓屏没开始）。"""
+        return bool(self._f1_preparing or self._pin_preparing_seq is not None)
+
+    def _sync_overlay_popup_suppression(self) -> None:
+        """抓屏准备期或截图浮层显示期间，让自家的气泡 / Toast 让位；结束后恢复。"""
+        suppressed = bool(self._overlay_preparing or self._overlay_active)
+        self.ball.set_bubbles_suppressed(suppressed)
+        self.toast.set_suppressed(suppressed)
+
+    def _on_overlay_active_changed(self, active: bool) -> None:
+        self._overlay_active = bool(active)
+        self._sync_overlay_popup_suppression()
+
+    def _clear_f1_prepare(self) -> None:
+        """F1 抓屏等待期结束（开始、失败或被守卫拦下）时收尾；幂等。"""
+        if not self._f1_preparing:
+            return
+        self._f1_preparing = False
+        self._sync_overlay_popup_suppression()
+
+    def _clear_pin_prepare(self, seq: int | None = None) -> None:
+        """贴图标注抓屏等待期收尾；传 seq 时只清自己那一路（新一次可能已经在等）。"""
+        if self._pin_preparing_seq is None:
+            return
+        if seq is not None and self._pin_preparing_seq != seq:
+            return
+        self._pin_preparing_seq = None
+        self._sync_overlay_popup_suppression()
 
     def _begin_overlay(self) -> None:
         # 延迟到点时再复核一次状态：可能已经被再次按 F1 重新计时、或用户打开了模态框 /
         # 开始了 GIF 录制；此时绝不能在一个已经可见的遮罩上再抓一次屏。
         if self._quitting or self.overlay.isVisible():
+            self._clear_f1_prepare()
             return
         if self.gif_recorder.state != "idle":
+            self._clear_f1_prepare()
             return
         if getattr(self, "_dialog_open", False) or QApplication.activeModalWidget() is not None:
+            self._clear_f1_prepare()
             return
         self.settings_window.hide()
         self.records_window.hide()
         self.hub_window.hide()
         self.notes_window.hide()
+        self._hide_pin_toolbar()
         self._pin_edit_id = None
-        if not self.overlay.begin():
+        started = self.overlay.begin()
+        # 成功：showEvent 已经把 _overlay_active 置 True，保持抑制；
+        # 失败：这里先解除抑制，下面的失败提示才能弹出来。
+        self._clear_f1_prepare()
+        if not started:
             self.toast.pop("无法开始截图", duration=1500)
         else:
             # 全局 Esc 兜底：Overlay 抢不到焦点时（前台锁等）也能退出截图。
@@ -1629,6 +1789,9 @@ class SelectionToolsApp(QObject):
 
         旧实现只往日志里写一条 warning，用户框选完点「翻译」什么都不发生，
         完全不知道是程序坏了还是自己操作错了。
+
+        这里不解除抓屏等待期的抑制：grab_failed 在 begin() 返回之前发出，调用方
+        （_begin_overlay / _enter_pin_annotation）拿到 False 后会清掉自己那一路再弹提示。
         """
         logger.warning("截屏失败：抓不到屏幕内容（远程桌面/锁屏/安全软件拦截时常见）")
         self.toast.pop("截屏失败：抓不到屏幕内容（远程桌面或锁屏下常见）", duration=3000)
@@ -1802,8 +1965,45 @@ class SelectionToolsApp(QObject):
         except Exception:
             logger.debug("屏蔽粘贴板图片轮询失败", exc_info=True)
 
+    def _hide_pin_toolbar(self) -> None:
+        self._pin_toolbar_pin_id = None
+        # 关工具栏即作废在途的延迟进画布 / 录制回调（例如 80ms 内按了 F1 或拖动贴图）。
+        self._pin_launch_seq += 1
+        try:
+            self.pin_toolbar.hide()
+        except Exception:
+            logger.debug("隐藏贴图工具栏失败", exc_info=True)
+
+    def _on_pin_geometry_changed(self, pin_id: str) -> None:
+        # 任何贴图被拖动 / 缩放都收起（不限于工具栏当前所属那张）。
+        if self.pin_toolbar.isVisible():
+            self._hide_pin_toolbar()
+
+    def _on_pin_menu_requested(self, pin_id: str) -> None:
+        if self.pin_toolbar.isVisible():
+            self._hide_pin_toolbar()
+
+    def _on_pin_removed(self, pin_id: str) -> None:
+        if self._pin_toolbar_pin_id == pin_id:
+            self._hide_pin_toolbar()
+
+    def _on_pin_bar_color_selected(self, color: str) -> None:
+        # 还没进画布的贴图工具栏：记住颜色，点标注工具进入时带上。
+        self._pin_bar_color = str(color or DEFAULT_COLOR)
+
+    def _on_pin_bar_width_changed(self, width: int) -> None:
+        try:
+            self._pin_bar_width = max(1, min(24, int(width)))
+        except (TypeError, ValueError):
+            pass
+
     def _on_pin_selected(self, pin_id: str) -> None:
-        """单击桌面贴图：以贴图为选区进入完整的内联标注工具栏（翻译/记录/绘图/文字）。"""
+        """单击桌面贴图：立刻在贴图旁弹出轻量工具栏（不遮屏、不抓底图）。
+
+        翻译 / 取字 / 记录 / 发给 DSH / 保存 / GIF 直接作用于贴图图片；点某个标注
+        工具才进入截图浮层的完整画布继续编辑。旧实现先等一个系统双击间隔再盖全屏，
+        单击体感 600–1000ms；现在单击即出，双击关闭仍由贴图自己接收（工具栏不挡贴图）。
+        """
         if self._quitting or self._dialog_open or self.overlay.isVisible():
             return
         if self.gif_recorder.state != "idle":
@@ -1812,8 +2012,123 @@ class SelectionToolsApp(QObject):
         pin = self.pin_manager.get(pin_id)
         if pin is None or not pin.isVisible():
             return
+        if self.pin_toolbar.isVisible() and self._pin_toolbar_pin_id == pin_id:
+            # 再点同一张贴图 = 收起工具栏
+            self._hide_pin_toolbar()
+            return
         image = pin.image()
         if image is None or image.isNull():
+            return
+        # 轻量工具栏不抓屏、不遮全屏：只收起会挡住按钮的划词工具栏，不动用户的
+        # 设置 / 记录 / 待办 / 笔记 / 翻译结果窗（那些只在真正进截图画布时才让位）。
+        self.toolbar.hide_toolbar()
+        self._pin_edit_id = None
+        self._pin_launch_seq += 1
+        self._pin_toolbar_pin_id = pin_id
+        self.pin_toolbar.reset_state(color=self._pin_bar_color, width=self._pin_bar_width)
+        self.pin_toolbar.show_near(QRect(pin.content_geometry()))
+        self._note_floating_shown()
+        logger.info("贴图工具栏弹出 pin=%s @%s", pin_id, pin.content_geometry())
+
+    def _on_pin_annotate_requested(self, pin_id: str) -> None:
+        """贴图右上角「标注」按钮 / 右键「标注…」：直接进入完整标注画布。"""
+        if self._quitting or self._dialog_open or self.overlay.isVisible():
+            return
+        if self.gif_recorder.state != "idle":
+            self.toast.pop("正在录制 GIF，先完成或取消再编辑贴图", duration=2000)
+            return
+        pin = self.pin_manager.get(pin_id)
+        if pin is None or not pin.isVisible():
+            return
+        self._hide_pin_toolbar()
+        self._pin_launch_seq += 1
+        seq = self._pin_launch_seq
+        # 统一等一小会儿再抓屏：右键菜单（StyledMenu）刚关的淡出帧、或标注按钮
+        # 的鼠标松开事件，都要等 DWM / 事件队列先处理完，免得残影进底图或松手穿透。
+        # 等待期也先压住自家气泡 / Toast，否则 80ms 里冒出来会被抓进底图。
+        self._pin_preparing_seq = seq
+        self._sync_overlay_popup_suppression()
+        QTimer.singleShot(
+            PIN_BAR_CAPTURE_DELAY_MS,
+            lambda: self._enter_pin_annotation(pin_id, None, seq),
+        )
+
+    def _on_pin_toolbar_action(self, action: str) -> None:
+        """贴图旁工具栏的文本 / 输出动作：直接拿贴图图片走原有截图动作链。"""
+        pin_id = self._pin_toolbar_pin_id
+        self._hide_pin_toolbar()
+        pin = self.pin_manager.get(pin_id) if pin_id else None
+        if pin is None or not pin.isVisible():
+            return
+        if action == "pin":
+            return
+        region = QRect(pin.content_geometry())
+        if action == "gif":
+            # 让 DWM 先把工具栏从屏幕上清掉，再开始抓帧（否则首帧可能带工具栏残影）。
+            self._pin_launch_seq += 1
+            seq = self._pin_launch_seq
+            QTimer.singleShot(
+                PIN_BAR_CAPTURE_DELAY_MS,
+                lambda: self._start_pin_gif(pin_id, seq),
+            )
+            return
+        image = pin.image()
+        if image is None or image.isNull():
+            return
+        from PySide6.QtGui import QPixmap
+
+        self._on_screenshot(QPixmap.fromImage(image), action, capture_region=region)
+
+    def _start_pin_gif(self, pin_id: str, seq: int) -> None:
+        if self._quitting or seq != self._pin_launch_seq:
+            return
+        if self.gif_recorder.state != "idle" or self.overlay.isVisible():
+            return
+        pin = self.pin_manager.get(pin_id) if pin_id else None
+        if pin is None or not pin.isVisible():
+            return
+        self.start_gif_recording(QRect(pin.content_geometry()))
+
+    def _on_pin_toolbar_tool(self, tool: str) -> None:
+        """点贴图旁工具栏的标注工具：带着所选工具 / 颜色 / 线宽进入完整画布。"""
+        pin_id = self._pin_toolbar_pin_id
+        self._hide_pin_toolbar()
+        if self._quitting or self._dialog_open or self.overlay.isVisible():
+            return
+        if self.gif_recorder.state != "idle":
+            self.toast.pop("正在录制 GIF，先完成或取消再编辑贴图", duration=2000)
+            return
+        if self.pin_manager.get(pin_id) is None:
+            return
+        # 工具栏刚隐藏，等它从 DWM 合成里消失后再抓全屏底图，免得底图上留下工具栏残影。
+        self._pin_launch_seq += 1
+        seq = self._pin_launch_seq
+        # 等待期先压住自家气泡 / Toast，免得它们被抓进底图或盖住接下来的浮层。
+        self._pin_preparing_seq = seq
+        self._sync_overlay_popup_suppression()
+        QTimer.singleShot(
+            PIN_BAR_CAPTURE_DELAY_MS,
+            lambda: self._enter_pin_annotation(pin_id, tool, seq),
+        )
+
+    def _enter_pin_annotation(self, pin_id: str, tool: str | None, seq: int) -> None:
+        if self._quitting or seq != self._pin_launch_seq:
+            self._clear_pin_prepare(seq)
+            return
+        if self._dialog_open or self.overlay.isVisible():
+            self._clear_pin_prepare(seq)
+            return
+        if self.gif_recorder.state != "idle":
+            self._clear_pin_prepare(seq)
+            self.toast.pop("正在录制 GIF，先完成或取消再编辑贴图", duration=2000)
+            return
+        pin = self.pin_manager.get(pin_id) if pin_id else None
+        if pin is None or not pin.isVisible():
+            self._clear_pin_prepare(seq)
+            return
+        image = pin.image()
+        if image is None or image.isNull():
+            self._clear_pin_prepare(seq)
             return
         self.settings_window.hide()
         self.records_window.hide()
@@ -1823,7 +2138,13 @@ class SelectionToolsApp(QObject):
         self.panel.hide()
         self._pin_edit_id = pin_id
         self._dismissed_by_click = False
-        if not self.overlay.begin_for_pin(QRect(pin.geometry()), image):
+        started = self.overlay.begin_for_pin(
+            QRect(pin.content_geometry()), image,
+            tool=tool, color=self._pin_bar_color, width=self._pin_bar_width,
+        )
+        # 成功时 showEvent 的 active_changed(True) 已维持抑制；失败则先解除再提示。
+        self._clear_pin_prepare(seq)
+        if not started:
             self._pin_edit_id = None
             self.hooks.set_escape_wanted(False)
             self.toast.pop("无法进入贴图标注", duration=1800)
@@ -1836,6 +2157,7 @@ class SelectionToolsApp(QObject):
             return
         self._ignore_dismiss_until = time.time() + 0.4
         self._pin_edit_id = None
+        self._hide_pin_toolbar()
         self.toolbar.hide_toolbar()
         self.panel.hide()
         if not self.gif_recorder.start(region):
@@ -1954,6 +2276,9 @@ class SelectionToolsApp(QObject):
 
     def _on_reading_changed(self, reading: bool) -> None:
         """朗读开始 / 结束：同步结果窗的 🔊/⏹ 与工具栏的「朗读 / 停止」。"""
+        if reading:
+            # 用户点了朗读（或朗读被重新拉起）就是还在用结果窗：撤销已排上的收起。
+            self._cancel_dismiss()
         try:
             self.panel.set_reading(bool(reading))
         except Exception:
@@ -2678,6 +3003,9 @@ class SelectionToolsApp(QObject):
         """重启/冷启动后补提一次层级，避免桌面小组件被同时启动的窗口压在后面。"""
         if self._quitting or self._restarting:
             return
+        # 截图浮层（或抓屏准备期）绝对不能把小组件重新提到前面。
+        if self._overlay_active or self._overlay_preparing or self.overlay.isVisible():
+            return
         if bool(self.cfg.get("desk_widget_enabled", True)) and self.desk_widget.is_active():
             self.desk_widget.raise_front()
 
@@ -3210,10 +3538,11 @@ class SelectionToolsApp(QObject):
                 [
                     ("screenshot", str(self.cfg.get("hotkey", ""))),
                     ("translate_selection", str(self.cfg.get("translate_hotkey", ""))),
-                    ("pin_clipboard", str(self.cfg.get("pin_hotkey", "f2") or "f2")),
-                    ("subtitles", str(self.cfg.get("subtitle_hotkey", "f3") or "f3")),
+                    ("pin_clipboard", str(self.cfg.get("pin_hotkey", config.DEFAULTS["pin_hotkey"]) or config.DEFAULTS["pin_hotkey"])),
+                    ("subtitles", str(self.cfg.get("subtitle_hotkey", config.DEFAULTS["subtitle_hotkey"]) or config.DEFAULTS["subtitle_hotkey"])),
                 ]
             )
+            self._sync_subtitle_hotkey_label()
             if rejected:
                 # 无效的快捷键必须让用户看见：旧实现静默丢掉，用户以为设好了
                 self.settings_window.show_banner(
@@ -3442,6 +3771,8 @@ class SelectionToolsApp(QObject):
         _safe_step("关闭截图编辑器", _close_editor)
         _safe_step("停止 GIF 录制", self.gif_recorder.shutdown)
         _safe_step("停止实时字幕", self.subtitles.shutdown)
+        self._pin_launch_seq += 1
+        _safe_step("隐藏贴图工具栏", self._hide_pin_toolbar)
         _safe_step("保存贴图状态", self.pin_manager.shutdown)
         _safe_step("保存配置", self.cfg.save)
         _safe_step("停主题监听", self.theme_watcher.stop)

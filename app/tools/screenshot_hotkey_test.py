@@ -41,6 +41,8 @@ def main() -> int:
 
     # ---------------------------------------------------------- 解析
     check("DEFAULTS 截图快捷键是 f1", config.DEFAULTS.get("hotkey") == "f1")
+    check("DEFAULTS 贴剪贴板图片快捷键是 f4", config.DEFAULTS.get("pin_hotkey") == "f4")
+    check("DEFAULTS 实时字幕保持 f3", config.DEFAULTS.get("subtitle_hotkey") == "f3")
     check("parse_hotkey('F1') 解析为无修饰 f1",
           parse_hotkey("F1") == {"ctrl": False, "alt": False, "shift": False, "win": False, "key": "f1"})
     check("parse_hotkey('ctrl+shift+f12') 保留修饰键",
@@ -98,6 +100,96 @@ def main() -> int:
     bad_path = write_cfg("bad.json", {"hotkey": ""})
     check("空快捷键配置回落到默认 f1", config.Config(bad_path).get("hotkey") == "f1")
 
+    # ---------------------------------------------------------- 贴图默认键迁移
+    fresh_keys = config.Config(TMP / "fresh-keys.json")
+    check("全新配置使用 f4 贴图 / f3 字幕",
+          fresh_keys.get("pin_hotkey") == "f4" and fresh_keys.get("subtitle_hotkey") == "f3"
+          and fresh_keys.get("pin_f4_migrated") is True)
+    for index, pin_raw in enumerate(("f2", "F2", " F2 ")):
+        old_pin_path = write_cfg(f"pin-old-{index}.json",
+                                 {"pin_hotkey": pin_raw, "subtitle_hotkey": "f3"})
+        old_pin = config.Config(old_pin_path)
+        old_pin_disk = json.loads(old_pin_path.read_text(encoding="utf-8"))
+        check(f"旧默认贴图 {pin_raw!r} 一次性迁为 f4 并写盘，字幕仍 f3",
+              old_pin.get("pin_hotkey") == "f4" and old_pin.get("subtitle_hotkey") == "f3"
+              and old_pin.get("pin_f4_migrated") is True
+              and old_pin_disk.get("pin_hotkey") == "f4" and old_pin_disk.get("subtitle_hotkey") == "f3"
+              and old_pin_disk.get("pin_f4_migrated") is True)
+
+    half_path = write_cfg("pin-half-old.json", {"subtitle_hotkey": "f3"})
+    half = config.Config(half_path)
+    half_disk = json.loads(half_path.read_text(encoding="utf-8"))
+    check("缺贴图键的旧配置取新默认 f4，字幕仍 f3",
+          half.get("pin_hotkey") == "f4" and half.get("subtitle_hotkey") == "f3"
+          and half_disk.get("pin_hotkey") == "f4" and half_disk.get("pin_f4_migrated") is True)
+
+    pin_only_path = write_cfg("pin-only-old.json", {"pin_hotkey": "f2"})
+    pin_only = config.Config(pin_only_path)
+    check("缺字幕键的旧贴图 f2 迁为 f4，字幕取默认 f3",
+          pin_only.get("pin_hotkey") == "f4" and pin_only.get("subtitle_hotkey") == "f3"
+          and json.loads(pin_only_path.read_text(encoding="utf-8")).get("pin_hotkey") == "f4")
+
+    custom_sub_path = write_cfg("pin-custom-sub.json", {"pin_hotkey": "f2", "subtitle_hotkey": "f9"})
+    custom_sub = config.Config(custom_sub_path)
+    check("贴图是旧默认、字幕自定义：贴图迁 f4、字幕保持 f9",
+          custom_sub.get("pin_hotkey") == "f4" and custom_sub.get("subtitle_hotkey") == "f9")
+
+    custom_pin_path = write_cfg("pin-custom-pin.json", {"pin_hotkey": "alt+p", "subtitle_hotkey": "f3"})
+    custom_pin = config.Config(custom_pin_path)
+    check("贴图已自定义：保留 alt+p，字幕 f3 不动",
+          custom_pin.get("pin_hotkey") == "alt+p" and custom_pin.get("subtitle_hotkey") == "f3")
+
+    for index, extra in enumerate((
+        {"hotkey": "f4"},
+        {"hotkey": "f1", "translate_hotkey": "f4"},
+        {"pin_hotkey": "f2", "subtitle_hotkey": "f4"},
+    )):
+        conflict_path = write_cfg(f"pin-conflict-{index}.json",
+                                  {**{"pin_hotkey": "f2", "subtitle_hotkey": "f3"}, **extra})
+        conflict = config.Config(conflict_path)
+        check(f"目标键 F4 被占用时不双绑、不覆盖自定义值：{extra}",
+              conflict.get("pin_hotkey") == "f2"
+              and conflict.get("subtitle_hotkey") == extra.get("subtitle_hotkey", "f3")
+              and conflict.get("hotkey") == extra.get("hotkey", "f1")
+              and conflict.get("translate_hotkey") == extra.get("translate_hotkey", "ctrl+alt+t"))
+
+    missing_conflict_path = write_cfg("pin-missing-conflict.json",
+                                      {"hotkey": "f4", "subtitle_hotkey": "f3"})
+    missing_conflict = config.Config(missing_conflict_path)
+    missing_conflict_disk = json.loads(missing_conflict_path.read_text(encoding="utf-8"))
+    check("缺贴图键但 F4 已被截图占用时回落 f2 并写盘，不双绑",
+          missing_conflict.get("pin_hotkey") == "f2"
+          and missing_conflict.get("hotkey") == "f4"
+          and missing_conflict.get("subtitle_hotkey") == "f3"
+          and missing_conflict_disk.get("pin_hotkey") == "f2"
+          and missing_conflict_disk.get("pin_f4_migrated") is True)
+
+    explicit_pin_path = write_cfg("pin-explicit.json",
+                                  {"pin_hotkey": "f2", "subtitle_hotkey": "f3", "pin_f4_migrated": True})
+    explicit_pin = config.Config(explicit_pin_path)
+    check("已迁移后主动保留 f2/f3 不会被再次覆盖",
+          explicit_pin.get("pin_hotkey") == "f2" and explicit_pin.get("subtitle_hotkey") == "f3")
+
+    blank_path = write_cfg("pin-blank.json",
+                           {"pin_hotkey": "", "subtitle_hotkey": "", "pin_f4_migrated": True})
+    blank = config.Config(blank_path)
+    check("显式空快捷键配置也回落到 f4/f3 并写盘",
+          blank.get("pin_hotkey") == "f4" and blank.get("subtitle_hotkey") == "f3"
+          and json.loads(blank_path.read_text(encoding="utf-8")).get("pin_hotkey") == "f4")
+    blank_conflict_path = write_cfg("pin-blank-conflict.json",
+                                    {"pin_hotkey": "", "hotkey": "f4", "pin_f4_migrated": True})
+    blank_conflict = config.Config(blank_conflict_path)
+    check("空贴图键且 F4 已被占用时回落 f2，不制造双绑",
+          blank_conflict.get("pin_hotkey") == "f2" and blank_conflict.get("hotkey") == "f4"
+          and blank_conflict.get("subtitle_hotkey") == "f3")
+
+    chosen_path = TMP / "pin-chosen.json"
+    chosen = config.Config(chosen_path)
+    chosen["pin_hotkey"] = "f2"
+    chosen.save()
+    check("新配置主动改回旧默认 f2 后重载仍保留",
+          config.Config(chosen_path).get("pin_hotkey") == "f2")
+
     # ---------------------------------------------------------- 钩子注册
     hooks = InputHooks()
     rejected = hooks.set_hotkeys([("screenshot", "f1"), ("translate_selection", "ctrl+alt+t")])
@@ -108,6 +200,17 @@ def main() -> int:
           any(name == "screenshot" and spec["key"] == "f1" for name, spec in hooks._hotkeys))
     rejected3 = hooks.set_hotkeys([("screenshot", "f25")])
     check("不存在的功能键 f25 被拒绝", len(rejected3) == 1, str(rejected3))
+    rejected_dup = hooks.set_hotkeys([("pin_clipboard", "f4"), ("subtitles", "f4")])
+    check("重复快捷键拒绝后一项，不产生双绑定",
+          len(rejected_dup) == 1 and "重复" in rejected_dup[0]
+          and [(name, spec["key"]) for name, spec in hooks._hotkeys] == [("pin_clipboard", "f4")],
+          str(rejected_dup))
+    hooks.set_hotkeys([("pin_clipboard", "f4"), ("subtitles", "f3")])
+    rejected_dup2 = hooks.set_hotkeys([("pin_clipboard", "f3"), ("subtitles", "f3")])
+    check("重复保存时回退的旧绑定也不会造成冲突",
+          len(rejected_dup2) == 1
+          and [(name, spec["key"]) for name, spec in hooks._hotkeys] == [("pin_clipboard", "f3")],
+          str(rejected_dup2))
 
     # ---------------------------------------------------------- 按键匹配（不装全局钩子）
     events: list[str] = []

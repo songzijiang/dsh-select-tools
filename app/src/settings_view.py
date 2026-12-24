@@ -274,7 +274,7 @@ class SettingsWindow(FloatingWindow):
         self.hk_selection = QLineEdit()
         self.hk_selection.setPlaceholderText("例如 alt+t")
         self.hk_pin = QLineEdit()
-        self.hk_pin.setPlaceholderText("例如 F2")
+        self.hk_pin.setPlaceholderText("例如 F4")
         self.hk_subtitle = QLineEdit()
         self.hk_subtitle.setPlaceholderText("例如 F3")
         form_hk.addRow(self._label("截图翻译"), self.hk_translate)
@@ -758,8 +758,8 @@ class SettingsWindow(FloatingWindow):
                 self._select_combo(self.combo_target, str(cfg.get("target_lang", "中文")))
             self.hk_translate.setText(str(cfg.get("hotkey", "")))
             self.hk_selection.setText(str(cfg.get("translate_hotkey", "")))
-            self.hk_pin.setText(str(cfg.get("pin_hotkey", "f2") or "f2"))
-            self.hk_subtitle.setText(str(cfg.get("subtitle_hotkey", "f3") or "f3"))
+            self.hk_pin.setText(str(cfg.get("pin_hotkey", config.DEFAULTS["pin_hotkey"]) or config.DEFAULTS["pin_hotkey"]))
+            self.hk_subtitle.setText(str(cfg.get("subtitle_hotkey", config.DEFAULTS["subtitle_hotkey"]) or config.DEFAULTS["subtitle_hotkey"]))
             self.cb_toolbar.setChecked(bool(cfg.get("toolbar_enabled", True)))
             self._select_combo(self.combo_engine, str(cfg.get("tts_engine", "sapi") or "sapi"))
             self._select_combo(self.combo_voice, str(cfg.get("tts_voice", "") or ""))
@@ -863,8 +863,8 @@ class SettingsWindow(FloatingWindow):
             "vision_model": self.vision_model.currentText().strip() or "deepseek-flash",
             "hotkey": self.hk_translate.text().strip().lower(),
             "translate_hotkey": self.hk_selection.text().strip().lower(),
-            "pin_hotkey": self.hk_pin.text().strip().lower() or "f2",
-            "subtitle_hotkey": self.hk_subtitle.text().strip().lower() or "f3",
+            "pin_hotkey": self.hk_pin.text().strip().lower() or config.DEFAULTS["pin_hotkey"],
+            "subtitle_hotkey": self.hk_subtitle.text().strip().lower() or config.DEFAULTS["subtitle_hotkey"],
             "toolbar_enabled": self.cb_toolbar.isChecked(),
             "tts_engine": self.combo_engine.currentData() or "sapi",
             "tts_voice": self._voice_value(),

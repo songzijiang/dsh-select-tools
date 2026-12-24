@@ -78,7 +78,10 @@ def main() -> int:
 
     app = QApplication.instance() or QApplication(sys.argv)
     from src import styles
-    from src.screenshot import GIF_EDIT_DELAY_MS, ScreenshotOverlay
+    from src.screenshot import (
+        GIF_EDIT_DELAY_MS, MIN_SELECTION_SIZE, ScreenshotOverlay,
+        compute_moved_selection, compute_resized_selection, selection_resize_edge,
+    )
     from src.screenshot import grab_virtual_background, virtual_screen_geometry
     from src.screenshot_editor import DEFAULT_COLOR, DEFAULT_WIDTH, SWATCHES, TOOLS
     from src.screenshot_toolbar import (
@@ -393,8 +396,9 @@ def main() -> int:
     check("画布几何严格贴合逻辑选区（无 1px 错位）", canvas.geometry() == overlay._selection,
           f"{canvas.geometry()} vs {overlay._selection}")
     check("画布已初始化默认工具 / 颜色 / 线宽",
-          canvas.tool == "rect" and canvas.color == DEFAULT_COLOR and canvas.width_value == DEFAULT_WIDTH
-          and toolbar.tool_buttons["rect"].isChecked()
+          canvas.tool == "select" and canvas.color == DEFAULT_COLOR and canvas.width_value == DEFAULT_WIDTH
+          and toolbar.tool_buttons["select"].isChecked()
+          and not toolbar.tool_buttons["rect"].isChecked()
           and toolbar.swatches[DEFAULT_COLOR].isChecked())
     check("旧内联操作条状态已清空并让位（_buttons 空 / 卡片=工具栏）",
           not overlay._buttons and overlay._card_rect == toolbar.geometry()
@@ -462,7 +466,8 @@ def main() -> int:
         drag(canvas, canvas_point(canvas, 50, 100), canvas_point(canvas, 150, 160))
         check(f"工具栏 {tool_key} 绘制生效", doc.ops[-1]["type"] == tool_key, str(doc.ops[-1].get("type")))
     toolbar.tool_buttons["highlight"].click()
-    drag(canvas, canvas_point(canvas, 70, 130), canvas_point(canvas, 190, 130))
+    # 选区下缘如今是「拖动边框调整」的热区；这里在选区中部画荧光笔，保持原意。
+    drag(canvas, canvas_point(canvas, 70, 100), canvas_point(canvas, 190, 100))
     check("工具栏荧光笔生效", doc.ops[-1]["type"] == "highlight")
     toolbar.tool_buttons["mosaic"].click()
     drag(canvas, canvas_point(canvas, 200, 60), canvas_point(canvas, 290, 140))
@@ -850,6 +855,8 @@ def main() -> int:
     overlay._enter_edit()
     app.processEvents()
     canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["rect"].click()
+    app.processEvents()
     pt = canvas_point(canvas, 80, 80)
     canvas.mousePressEvent(FakeMouse(pt))
     canvas.mouseReleaseEvent(FakeMouse(pt))
@@ -941,6 +948,87 @@ def main() -> int:
     check("选择工具：删除可撤销找回", len(doc.ops) == 1 and doc.ops[0].get("type") == "rect")
     overlay.cancel()
     app.processEvents()
+
+    # ---- B6d. 选择工具连续拖动：每个 mouseMove 都按「按下原点 + 当前总偏移」定位，不累加飞走
+    overlay, captured, cancelled, gifs = make_overlay()
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["rect"].click()
+    app.processEvents()
+    drag(canvas, canvas_point(canvas, 40, 40), canvas_point(canvas, 120, 100))
+    app.processEvents()
+    rect_op = doc.ops[0]
+    toolbar.tool_buttons["select"].click()
+    app.processEvents()
+    sx, sy = canvas._sx(), canvas._sy()
+    center = canvas_point(canvas, 80, 70)
+    canvas.mousePressEvent(FakeMouse(center))
+    canvas.mouseReleaseEvent(FakeMouse(center))
+    check("选择工具（连续拖动前置）：点矩形选中它", canvas._selected_shape is rect_op)
+    canvas.mousePressEvent(FakeMouse(center))
+    accumulated_ok = True
+    for index, (wx, wy) in enumerate(((6, 4), (14, 9), (24, 15), (30, 18)), 1):
+        canvas.mouseMoveEvent(FakeMouse(QPointF(center.x() + wx, center.y() + wy)))
+        app.processEvents()
+        want_x, want_y = wx / max(1e-6, sx), wy / max(1e-6, sy)
+        ok = (
+            abs((rect_op["p1"][0] - 40) - want_x) < 0.02
+            and abs((rect_op["p1"][1] - 40) - want_y) < 0.02
+            and abs((rect_op["p2"][0] - 120) - want_x) < 0.02
+            and abs((rect_op["p2"][1] - 100) - want_y) < 0.02
+        )
+        accumulated_ok = accumulated_ok and ok
+        check(f"选择工具：第 {index} 个 mouseMove 后位置 = 原点 + 当前偏移（不累加）",
+              ok, f"p1={rect_op['p1']} p2={rect_op['p2']} want=+{want_x:.1f},+{want_y:.1f}")
+    canvas.mouseReleaseEvent(FakeMouse(QPointF(center.x() + 30, center.y() + 18)))
+    app.processEvents()
+    check("选择工具：连续拖动四次后松手，矩形停在鼠标最终位置且大小不变",
+          accumulated_ok
+          and abs(rect_op["p1"][0] - 70) < 0.02 and abs(rect_op["p1"][1] - 58) < 0.02
+          and abs((rect_op["p2"][0] - rect_op["p1"][0]) - 80) < 0.02
+          and abs((rect_op["p2"][1] - rect_op["p1"][1]) - 60) < 0.02,
+          str(rect_op))
+    canvas.undo()
+    app.processEvents()
+    check("选择工具：多次 mouseMove 只记一次撤销快照，Ctrl+Z 回到原位",
+          len(doc.ops) == 1 and abs(doc.ops[0]["p1"][0] - 40) < 0.02
+          and abs(doc.ops[0]["p1"][1] - 40) < 0.02, str(doc.ops[0]))
+    close_overlay(overlay)
+
+    # ---- B6e. 选择工具缩放：拖控制点越过对边后，对角的固定锚点不能逐帧漂移
+    overlay, captured, cancelled, gifs = make_overlay()
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["rect"].click()
+    app.processEvents()
+    drag(canvas, canvas_point(canvas, 40, 40), canvas_point(canvas, 120, 100))
+    app.processEvents()
+    rect_op = doc.ops[0]
+    toolbar.tool_buttons["select"].click()
+    app.processEvents()
+    center = canvas_point(canvas, 80, 70)
+    canvas.mousePressEvent(FakeMouse(center))
+    canvas.mouseReleaseEvent(FakeMouse(center))
+    corner = canvas_point(canvas, 120, 100)
+    canvas.mousePressEvent(FakeMouse(corner))
+    canvas.mouseMoveEvent(FakeMouse(canvas_point(canvas, 20, 20)))
+    app.processEvents()
+    xs = sorted((rect_op["p1"][0], rect_op["p2"][0]))
+    ys = sorted((rect_op["p1"][1], rect_op["p2"][1]))
+    check("选择工具缩放：第一次拖过对边后固定角仍在原 (40,40)",
+          abs(xs[1] - 40) < 0.02 and abs(ys[1] - 40) < 0.02, str(rect_op))
+    canvas.mouseMoveEvent(FakeMouse(canvas_point(canvas, 10, 10)))
+    app.processEvents()
+    xs = sorted((rect_op["p1"][0], rect_op["p2"][0]))
+    ys = sorted((rect_op["p1"][1], rect_op["p2"][1]))
+    check("选择工具缩放：继续拖过对边，对角落点不跟着前帧漂移",
+          abs(xs[0] - 10) < 0.02 and abs(ys[0] - 10) < 0.02
+          and abs(xs[1] - 40) < 0.02 and abs(ys[1] - 40) < 0.02,
+          str(rect_op))
+    canvas.mouseReleaseEvent(FakeMouse(canvas_point(canvas, 10, 10)))
+    close_overlay(overlay)
 
     # ---- B7. 快捷键 Ctrl+C / Ctrl+S / Enter / Esc
     for key, mods, expected_action in (
@@ -1047,6 +1135,8 @@ def main() -> int:
     check("DPR1.25：控件坐标双轴映射到底图像素（200,150）→（250,187.5）",
           abs(mapped.x() - 250) < 0.01 and abs(mapped.y() - 187.5) < 0.01,
           f"{mapped.x()},{mapped.y()}")
+    toolbar.tool_buttons["rect"].click()
+    app.processEvents()
     drag(canvas, QPointF(40, 30), QPointF(140, 100))
     op = doc.ops[-1] if doc.ops else {}
     check("DPR1.25：拖拽生成的标注坐标在底图像素域（≈50,37.5 → 175,125）",
@@ -1134,6 +1224,708 @@ def main() -> int:
           and not overlay.isVisible() and overlay._canvas is None
           and overlay._toolbar is None and overlay._doc is None
           and overlay._background is None)
+
+    # ============================================================ C. 序号双击 / 选区边框调整
+    # ---- C1. 序号工具双击 = 复制图片，不残留双击产生的序号
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["step"].click()
+    app.processEvents()
+    pt = QPointF(120, 120)
+    canvas.mousePressEvent(FakeMouse(pt))
+    canvas.mouseReleaseEvent(FakeMouse(pt))
+    check("序号工具：单击立即生成序号 1",
+          len(doc.ops) == 1 and doc.ops[-1].get("type") == "step"
+          and doc.ops[-1].get("number") == 1, str(doc.ops))
+    canvas.mouseDoubleClickEvent(FakeMouse(pt))
+    check("序号工具：双击第二下按下阶段不提前关闭",
+          overlay.is_editing and not captured)
+    canvas.mouseReleaseEvent(FakeMouse(pt))
+    app.processEvents()
+    check("序号工具双击：复制并关闭，不回滚第一下之前已有的标注",
+          len(captured) == 1 and captured[0][1] == "copy" and not overlay.isVisible()
+          and doc.ops == [] and not doc._undo_stack and not doc.redo_stack,
+          f"ops={doc.ops} undo={len(doc._undo_stack)} redo={len(doc.redo_stack)}")
+    if captured:
+        copied_img = captured[0][0].toImage()
+        check("序号工具双击：复制图里没有那枚临时序号",
+              copied_img.pixelColor(int(pt.x()), int(pt.y())).name() != "#ff3b30",
+              copied_img.pixelColor(int(pt.x()), int(pt.y())).name())
+    close_overlay(overlay)
+
+    # ---- C2. 序号双击回滚：已有标注 / 重做栈保留；取消复制后编号与历史不跳号
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["step"].click()
+    app.processEvents()
+    p0 = QPointF(110, 140)
+    canvas.mousePressEvent(FakeMouse(p0))
+    canvas.mouseReleaseEvent(FakeMouse(p0))
+    toolbar.tool_buttons["rect"].click()
+    app.processEvents()
+    drag(canvas, QPointF(60, 150), QPointF(140, 200))
+    app.processEvents()
+    canvas.undo()
+    app.processEvents()
+    check("序号双击回滚前置：已有序号 1，撤销后 redo 栈非空",
+          len(doc.ops) == 1 and doc.ops[0].get("number") == 1 and len(doc.redo_stack) == 1)
+    toolbar.tool_buttons["step"].click()
+    app.processEvents()
+    p1 = QPointF(250, 150)
+    canvas.mousePressEvent(FakeMouse(p1))
+    canvas.mouseReleaseEvent(FakeMouse(p1))
+    check("序号工具：第二次单击编号为 2", len(doc.ops) == 2
+          and doc.ops[-1].get("number") == 2, str([o.get("number") for o in doc.ops]))
+    canvas.mouseDoubleClickEvent(FakeMouse(p1))
+    # 第二下按下后拖开 ≥6px = 取消复制；仍应回滚第一下提交的序号 2
+    canvas.mouseReleaseEvent(FakeMouse(QPointF(p1.x() + 20, p1.y())))
+    app.processEvents()
+    check("序号双击后拖开取消复制：只回滚刚加的序号 2，原序号与 redo 栈保留",
+          overlay.is_editing and len(doc.ops) == 1 and doc.ops[0].get("number") == 1
+          and len(doc.redo_stack) == 1 and not captured,
+          f"ops={[o.get('number') for o in doc.ops]} redo={len(doc.redo_stack)} caps={len(captured)}")
+    p2 = QPointF(300, 180)
+    canvas.mousePressEvent(FakeMouse(p2))
+    canvas.mouseReleaseEvent(FakeMouse(p2))
+    check("双击回滚后下一次单击仍从 2 编号（不跳号）",
+          len(doc.ops) == 2 and doc.ops[-1].get("number") == 2,
+          str([o.get("number") for o in doc.ops]))
+    close_overlay(overlay)
+
+    # ---- C3. 选区边框 / 四角热区与尺寸约束（纯函数）
+    check("选区热区：四边 / 四角 / 中心 / 远处判定",
+          selection_resize_edge(QRect(100, 100, 100, 100), QPoint(100, 150)) == "w"
+          and selection_resize_edge(QRect(100, 100, 100, 100), QPoint(199, 150)) == "e"
+          and selection_resize_edge(QRect(100, 100, 100, 100), QPoint(150, 100)) == "n"
+          and selection_resize_edge(QRect(100, 100, 100, 100), QPoint(150, 199)) == "s"
+          and selection_resize_edge(QRect(100, 100, 100, 100), QPoint(99, 101)) == "nw"
+          and selection_resize_edge(QRect(100, 100, 100, 100), QPoint(201, 199)) == "se"
+          and selection_resize_edge(QRect(100, 100, 100, 100), QPoint(101, 199)) == "sw"
+          and selection_resize_edge(QRect(100, 100, 100, 100), QPoint(150, 150)) == ""
+          and selection_resize_edge(QRect(100, 100, 100, 100), QPoint(300, 300)) == "",
+          str(selection_resize_edge(QRect(100, 100, 100, 100), QPoint(99, 101))))
+    check("选区调整：最小尺寸与屏幕边界约束",
+          compute_resized_selection(QRect(100, 100, 200, 200), "w", 500, 0,
+                                    QRect(0, 0, 800, 600)).width() == MIN_SELECTION_SIZE
+          and compute_resized_selection(QRect(100, 100, 200, 200), "e", -500, 0,
+                                        QRect(0, 0, 800, 600)).width() == MIN_SELECTION_SIZE
+          and compute_resized_selection(QRect(100, 100, 200, 200), "nw", -500, -500,
+                                        QRect(0, 0, 800, 600)) == QRect(0, 0, 300, 300)
+          and compute_resized_selection(QRect(100, 100, 200, 200), "se", 500, 500,
+                                        QRect(0, 0, 800, 600)) == QRect(100, 100, 700, 500))
+
+    def canvas_event_at(overlay, point):
+        canvas = overlay._canvas
+        return FakeMouse(QPointF(point.x() - canvas.x(), point.y() - canvas.y()))
+
+    def drag_canvas_border(overlay, start, steps):
+        """按「浮层统一坐标」给画布发鼠标事件（画布拖动中会实时改几何 / 位置）。"""
+        canvas = overlay._canvas
+        canvas.mousePressEvent(canvas_event_at(overlay, start))
+        for point in steps:
+            canvas.mouseMoveEvent(canvas_event_at(overlay, point))
+        canvas.mouseReleaseEvent(canvas_event_at(overlay, steps[-1]))
+        app.processEvents()
+
+    # ---- C4. 编辑态：边框悬停光标、拖动右/左上角、标注平移、撤销 / 重做栈平移
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    resize_events = []
+    overlay.edit_started.connect(lambda pix: resize_events.append(pix.copy()))
+    toolbar.tool_buttons["rect"].click()
+    app.processEvents()
+    drag(canvas, QPointF(60, 60), QPointF(160, 120))
+    app.processEvents()
+    check("选区调整前置：编辑态画布内正常绘制矩形",
+          len(doc.ops) == 1 and doc.ops[0].get("type") == "rect")
+    canvas.mouseMoveEvent(FakeMouse(QPointF(canvas.width() - 2, canvas.height() / 2)))
+    check("边框悬停（画布内侧）：右边缘 → 水平调整光标",
+          canvas.cursor().shape() == Qt.SizeHorCursor, str(canvas.cursor().shape()))
+    canvas.mouseMoveEvent(FakeMouse(QPointF(canvas.width() / 2, canvas.height() / 2)))
+    check("离开边框热区：恢复当前工具光标",
+          canvas.cursor().shape() == Qt.CrossCursor, str(canvas.cursor().shape()))
+    start_r = QRect(overlay._selection)
+    cy = start_r.center().y()
+    start = QPoint(start_r.right(), cy)
+    drag_canvas_border(overlay, start, [QPoint(start.x() + 10, cy), QPoint(start.x() + 30, cy)])
+    newr = QRect(overlay._selection)
+    check("编辑态：拖右边缘向外 → 选区向右扩 30px",
+          newr.left() == start_r.left() and newr.top() == start_r.top()
+          and newr.right() == start_r.right() + 30 and newr.bottom() == start_r.bottom(),
+          f"{start_r} -> {newr}")
+    check("编辑态：canvas 几何 / doc.base 同步新选区，画布与文档对象未重建",
+          canvas.geometry() == newr and doc.base.width() == newr.width()
+          and doc.base.height() == newr.height()
+          and overlay._canvas is canvas and overlay._doc is doc
+          and overlay._card_rect == toolbar.geometry(),
+          f"geo={canvas.geometry()} base={doc.base.width()}x{doc.base.height()}")
+    check("编辑态：右扩不改已有标注坐标",
+          abs(doc.ops[0]["p1"][0] - 60) < 0.01 and abs(doc.ops[0]["p1"][1] - 60) < 0.01,
+          str(doc.ops[0]))
+    check("编辑态：调整选区后重发 edit_started（自动复制用新裁剪尺寸）",
+          bool(resize_events) and resize_events[-1].width() == newr.width()
+          and resize_events[-1].height() == newr.height())
+    # 再画一个矩形，制造多层撤销历史
+    drag(canvas, QPointF(200, 70), QPointF(300, 140))
+    app.processEvents()
+    check("编辑态：第二个矩形已加入（撤销栈 2 层）",
+          len(doc.ops) == 2 and len(doc._undo_stack) == 2)
+    before_left = QRect(overlay._selection)
+    start = QPoint(before_left.left(), before_left.top())
+    drag_canvas_border(overlay, start, [QPoint(start.x() - 10, start.y() - 6),
+                                         QPoint(start.x() - 20, start.y() - 12)])
+    after = QRect(overlay._selection)
+    r1, r2 = doc.ops[0], doc.ops[1]
+    check("编辑态：拖左上角向外 → 左 / 上各扩 20 / 12，右 / 下不动",
+          after.left() == before_left.left() - 20 and after.top() == before_left.top() - 12
+          and after.right() == before_left.right() and after.bottom() == before_left.bottom(),
+          f"{before_left} -> {after}")
+    check("编辑态：底图重裁，已有标注按屏幕原位整体平移 +20/+12",
+          doc.base.width() == after.width() and doc.base.height() == after.height()
+          and abs(r1["p1"][0] - 80) < 0.01 and abs(r1["p1"][1] - 72) < 0.01
+          and abs(r2["p1"][0] - 220) < 0.01 and abs(r2["p1"][1] - 82) < 0.01,
+          f"{r1['p1']} {r2['p1']} base={doc.base.width()}x{doc.base.height()}")
+    canvas.undo()
+    app.processEvents()
+    check("调整选区后撤销：历史快照同样平移（不会跳回旧坐标）",
+          len(doc.ops) == 1 and abs(doc.ops[0]["p1"][0] - 80) < 0.01
+          and abs(doc.ops[0]["p1"][1] - 72) < 0.01,
+          str([o.get("p1") for o in doc.ops]))
+    canvas.redo()
+    app.processEvents()
+    check("调整选区后重做：恢复的标注同样位于新坐标系",
+          len(doc.ops) == 2 and abs(doc.ops[1]["p1"][0] - 220) < 0.01
+          and abs(doc.ops[1]["p1"][1] - 82) < 0.01,
+          str([o.get("p1") for o in doc.ops]))
+    cur = QRect(overlay._selection)
+    cy = cur.center().y()
+    start = QPoint(cur.right(), cy)
+    drag_canvas_border(overlay, start, [QPoint(cur.left() - 80, cy)])
+    narrowed = QRect(overlay._selection)
+    check("选区调整：拖过对侧 → 停在最小宽度，不翻转",
+          narrowed.width() == MIN_SELECTION_SIZE and narrowed.left() == cur.left()
+          and narrowed.right() == cur.left() + MIN_SELECTION_SIZE - 1,
+          f"{cur} -> {narrowed}")
+    cur = QRect(overlay._selection)
+    cy = cur.center().y()
+    start = QPoint(cur.left(), cy)
+    drag_canvas_border(overlay, start, [QPoint(-100, cy)])
+    clamped = QRect(overlay._selection)
+    check("选区调整：拖出浮层边缘 → 夹在屏幕内，右边缘锚定",
+          clamped.left() == 0 and clamped.right() == cur.right()
+          and clamped.width() == cur.width() + cur.left(),
+          f"{cur} -> {clamped}")
+    check("选区调整：始终留在浮层范围内", overlay.rect().contains(overlay._selection),
+          f"{overlay._selection} in {overlay.rect()}")
+    close_overlay(overlay)
+
+    # ---- C5. 调整边框前自动提交未回车文字；文字标注随裁剪平移
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["text"].click()
+    app.processEvents()
+    canvas.mousePressEvent(FakeMouse(QPointF(150, 110)))
+    canvas.mouseReleaseEvent(FakeMouse(QPointF(150, 110)))
+    app.processEvents()
+    edit = canvas._text_edit
+    if edit is not None:
+        edit.setText("边框调整保留")
+    check("边框调整前置：文字输入框已打开", edit is not None)
+    r = QRect(overlay._selection)
+    cy = r.center().y()
+    start = QPoint(r.right(), cy)
+    drag_canvas_border(overlay, start, [QPoint(start.x() + 24, cy)])
+    app.processEvents()
+    text_ops = [o for o in doc.ops if o.get("type") == "text"]
+    check("拖边框前自动提交未回车文字，文字标注保留",
+          canvas._text_edit is None and len(text_ops) == 1
+          and text_ops[0].get("text") == "边框调整保留"
+          and abs(text_ops[0]["x"] - 150) < 0.01
+          and doc.base.width() == overlay._selection.width(),
+          f"ops={doc.ops} base={doc.base.width()}")
+    close_overlay(overlay)
+
+    # ---- C6. 边框内侧双击仍是复制图片，不调整选区、不产生序号
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["step"].click()
+    app.processEvents()
+    r = QRect(overlay._selection)
+    edge_pt = QPoint(r.right() - 2, r.center().y())
+    canvas.mousePressEvent(canvas_event_at(overlay, edge_pt))
+    canvas.mouseReleaseEvent(canvas_event_at(overlay, edge_pt))
+    app.processEvents()
+    check("边框内侧第一下单击不改变选区、不留下序号",
+          overlay._selection == r and not doc.ops and overlay.is_editing)
+    canvas.mouseDoubleClickEvent(canvas_event_at(overlay, edge_pt))
+    canvas.mouseReleaseEvent(canvas_event_at(overlay, edge_pt))
+    app.processEvents()
+    check("边框内侧双击：复制图片并关闭（不调整选区、不产生序号）",
+          len(captured) == 1 and captured[0][1] == "copy" and not overlay.isVisible()
+          and not doc.ops, f"caps={len(captured)} ops={doc.ops}")
+    close_overlay(overlay)
+
+    # ---- C7. 非编辑态（auto_edit=False）同样支持边框调整，操作条按新选区重排
+    overlay, captured, cancelled, gifs = make_overlay(
+        selection=QRect(100, 100, 400, 260), auto_edit=False)
+    overlay.repaint()
+    app.processEvents()
+    r = QRect(overlay._selection)
+    overlay.mouseMoveEvent(FakeMouse(QPointF(r.left() + 2, r.center().y())))
+    check("非编辑态：边框悬停 → 水平调整光标",
+          overlay.cursor().shape() == Qt.SizeHorCursor, str(overlay.cursor().shape()))
+    start = QPoint(r.center().x(), r.top())
+    overlay.mousePressEvent(FakeMouse(QPointF(start)))
+    overlay.mouseMoveEvent(FakeMouse(QPointF(start.x(), start.y() - 20)))
+    overlay.mouseReleaseEvent(FakeMouse(QPointF(start.x(), start.y() - 20)))
+    overlay.repaint()
+    app.processEvents()
+    newr = QRect(overlay._selection)
+    check("非编辑态：拖上边框向上扩 20px，操作条按新选区重排",
+          newr.top() == r.top() - 20 and newr.left() == r.left()
+          and newr.width() == r.width() and newr.height() == r.height() + 20
+          and bool(overlay._buttons) and overlay._card_rect.isValid()
+          and not overlay.is_editing,
+          f"{r} -> {newr} buttons={len(overlay._buttons)}")
+    copy_box = next((box for box, _label, action in overlay._buttons if action == "copy"), None)
+    check("非编辑态：调整后操作条重绘出「复制图片」", copy_box is not None)
+    if copy_box is not None:
+        overlay.mousePressEvent(FakeMouse(QPointF(copy_box.center())))
+        overlay.mouseReleaseEvent(FakeMouse(QPointF(copy_box.center())))
+        app.processEvents()
+        check("非编辑态：点操作条「复制图片」仍正常复制并关闭",
+              len(captured) == 1 and captured[0][1] == "copy" and not overlay.isVisible(),
+              str([a for _p, a in captured]))
+    else:
+        close_overlay(overlay)
+
+    # ---- C8. 高 DPI（1.25）下调整边框：base 是物理像素，标注按整型像素原点差平移
+    overlay, captured, cancelled, gifs = make_overlay(
+        dpr=1.25, selection=QRect(100, 100, 400, 300))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    toolbar.tool_buttons["rect"].click()
+    app.processEvents()
+    drag(canvas, QPointF(60, 60), QPointF(160, 120))
+    app.processEvents()
+    r = QRect(overlay._selection)
+    start = QPoint(r.left(), r.top())
+    drag_canvas_border(overlay, start, [QPoint((start.x() + r.left() - 16) // 2,
+                                               (start.y() + r.top() - 12) // 2),
+                                         QPoint(r.left() - 16, r.top() - 12)])
+    after = QRect(overlay._selection)
+    dxp = int(r.left() * 1.25) - int(after.left() * 1.25)
+    dyp = int(r.top() * 1.25) - int(after.top() * 1.25)
+    op = doc.ops[0] if doc.ops else {}
+    check("DPR1.25：拖左上角调整后底图为新物理像素裁剪、标注按取整像素平移",
+          after.left() == r.left() - 16 and after.top() == r.top() - 12
+          and doc.base.width() == int(after.width() * 1.25)
+          and doc.base.height() == int(after.height() * 1.25)
+          and abs(op.get("p1", [0, 0])[0] - (75 + dxp)) < 0.01
+          and abs(op.get("p1", [0, 0])[1] - (75 + dyp)) < 0.01
+          and canvas.geometry() == after,
+          f"after={after} base={doc.base.width()}x{doc.base.height()} "
+          f"dxp={dxp} dyp={dyp} op={op.get('p1')}")
+    close_overlay(overlay)
+
+    # ---- C9. 编辑态：选区边框外侧热区双击也必须复制（释放不能提前 return 吞掉）
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    r = QRect(overlay._selection)
+    outer_pt = QPoint(r.right() + 3, r.center().y())
+    overlay.mousePressEvent(FakeMouse(QPointF(outer_pt)))
+    overlay.mouseReleaseEvent(FakeMouse(QPointF(outer_pt)))
+    overlay.mouseDoubleClickEvent(FakeMouse(QPointF(outer_pt)))
+    overlay.mouseReleaseEvent(FakeMouse(QPointF(outer_pt)))
+    app.processEvents()
+    check("编辑态：选区边框外侧热区双击 → 复制图片并关闭",
+          len(captured) == 1 and captured[0][1] == "copy" and not overlay.isVisible(),
+          f"caps={len(captured)} editing={overlay.is_editing}")
+    close_overlay(overlay)
+
+    # ---- C10. 真实 Qt 事件的 scenePosition：canvas 被实时移动后局部坐标陈旧也不错位
+    class FakeMouseScene(FakeMouse):
+        def __init__(self, scene, local):
+            super().__init__(local)
+            self._scene = QPointF(scene)
+
+        def scenePosition(self):
+            return self._scene
+
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    r = QRect(overlay._selection)
+    canvas.mousePressEvent(canvas_event_at(overlay, QPoint(r.left(), r.top())))
+    target = QPoint(r.left() - 18, r.top() - 14)
+    # 局部坐标故意给一个“过期”的值；真实 Qt 下以 scenePosition 为准。
+    canvas.mouseMoveEvent(FakeMouseScene(target, QPointF(4, 4)))
+    check("真实 Qt 事件：scenePosition 抵消 canvas 移动后的局部坐标偏差",
+          overlay._resize_rect.left() == r.left() - 18
+          and overlay._resize_rect.top() == r.top() - 14,
+          str(overlay._resize_rect))
+    canvas.mouseReleaseEvent(FakeMouseScene(target, QPointF(4, 4)))
+    app.processEvents()
+    check("scenePosition 拖动松手后选区与新底图正确",
+          overlay._selection.left() == r.left() - 18
+          and overlay._selection.top() == r.top() - 14
+          and doc.base.width() == overlay._selection.width()
+          and canvas.geometry() == overlay._selection,
+          f"{overlay._selection} base={doc.base.width()}")
+    close_overlay(overlay)
+
+    # ---- C11. 拖动边框期间快捷键被拦截；Esc 只取消调整
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    r = QRect(overlay._selection)
+    start = QPoint(r.right(), r.center().y())
+    canvas.mousePressEvent(canvas_event_at(overlay, start))
+    canvas.mouseMoveEvent(canvas_event_at(overlay, QPoint(start.x() + 10, start.y())))
+    overlay.keyPressEvent(FakeKey(Qt.Key_C, Qt.ControlModifier))
+    overlay.keyPressEvent(FakeKey(Qt.Key_Return))
+    check("拖动边框期间 Ctrl+C / Enter 被忽略（不导出旧选区、不关窗）",
+          not captured and overlay.is_editing, f"caps={len(captured)} editing={overlay.is_editing}")
+    overlay.keyPressEvent(FakeKey(Qt.Key_Escape))
+    app.processEvents()
+    check("拖动边框期间 Esc 只取消调整，恢复原选区且仍在编辑",
+          overlay.is_editing and overlay._selection == r and not overlay._resizing
+          and overlay._canvas is canvas and canvas.geometry() == r
+          and canvas._crop_preview is None and not captured,
+          f"sel={overlay._selection} canvas={canvas.geometry()}")
+    close_overlay(overlay)
+
+    # ---- C12. 非编辑态操作条未重绘时，移出边框仍需还原十字光标
+    overlay, captured, cancelled, gifs = make_overlay(
+        selection=QRect(100, 100, 400, 260), auto_edit=False)
+    overlay._buttons = []
+    overlay._card_rect = QRect()
+    r = QRect(overlay._selection)
+    overlay.mouseMoveEvent(FakeMouse(QPointF(r.left(), r.center().y())))
+    on_edge = overlay.cursor().shape() == Qt.SizeHorCursor
+    overlay.mouseMoveEvent(FakeMouse(QPointF(r.center())))
+    check("非编辑态：操作条未重绘时离开边框也恢复十字光标",
+          on_edge and overlay.cursor().shape() == Qt.CrossCursor,
+          f"edge={on_edge} center={overlay.cursor().shape()}")
+    close_overlay(overlay)
+
+    # ============================================================ D. 默认「选择」+ 空白处拖动整个选区
+    # ---- D1. 选区整体平移（纯函数）：宽高不变、越界夹在边界内
+    check("选区平移：宽高不变、按位移整体平移",
+          compute_moved_selection(QRect(100, 100, 200, 150), 30, -20, QRect(0, 0, 800, 600))
+          == QRect(130, 80, 200, 150))
+    check("选区平移：越界夹在屏幕内且不缩小",
+          compute_moved_selection(QRect(100, 100, 200, 150), -500, -500, QRect(0, 0, 800, 600))
+          == QRect(0, 0, 200, 150)
+          and compute_moved_selection(QRect(100, 100, 200, 150), 5000, 5000, QRect(0, 0, 800, 600))
+          == QRect(600, 450, 200, 150)
+          and compute_resized_selection(QRect(100, 100, 200, 150), "move", 30, -20,
+                                        QRect(0, 0, 800, 600)) == QRect(130, 80, 200, 150))
+    check("选区平移：全屏选区没有可移动空间，保持原样",
+          compute_moved_selection(QRect(0, 0, 800, 600), 30, 30, QRect(0, 0, 800, 600))
+          == QRect(0, 0, 800, 600))
+
+    # ---- D2. 选择工具悬停光标：空白处整体移动、标注上箭头、边框 / 角仍是缩放
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    check("默认工具是「选择」：按钮高亮、初始为箭头光标",
+          canvas.tool == "select" and toolbar.tool_buttons["select"].isChecked()
+          and not toolbar.tool_buttons["rect"].isChecked()
+          and canvas.cursor().shape() == Qt.ArrowCursor,
+          f"tool={canvas.tool} cursor={canvas.cursor().shape()}")
+    canvas.mouseMoveEvent(FakeMouse(QPointF(canvas.width() / 2, canvas.height() / 2)))
+    check("选择工具：空白处悬停 → 整体移动光标",
+          canvas.cursor().shape() == Qt.SizeAllCursor, str(canvas.cursor().shape()))
+    toolbar.tool_buttons["rect"].click()
+    app.processEvents()
+    drag(canvas, canvas_point(canvas, 120, 80), canvas_point(canvas, 220, 140))
+    app.processEvents()
+    toolbar.tool_buttons["select"].click()
+    app.processEvents()
+    canvas.mouseMoveEvent(FakeMouse(canvas_point(canvas, 170, 110)))
+    check("选择工具：悬停在标注元素上 → 箭头（不显示整体移动光标）",
+          canvas.cursor().shape() == Qt.ArrowCursor, str(canvas.cursor().shape()))
+    canvas.mouseMoveEvent(FakeMouse(QPointF(canvas.width() / 2, canvas.height() - 1)))
+    check("选择工具：下边框热区优先 → 垂直调整光标",
+          canvas.cursor().shape() == Qt.SizeVerCursor, str(canvas.cursor().shape()))
+    canvas.mouseMoveEvent(FakeMouse(QPointF(canvas.width() - 1, canvas.height() - 1)))
+    check("选择工具：右下角热区 → 斜向调整光标",
+          canvas.cursor().shape() == Qt.SizeFDiagCursor, str(canvas.cursor().shape()))
+    close_overlay(overlay)
+
+    # ---- D3. 默认选择工具下拖空白处：整个选区平移，底图 / 标注 / 工具栏 / 历史同步
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    moved_events: list = []
+    overlay.edit_started.connect(lambda pix: moved_events.append(pix.copy()))
+    doc.add({"type": "rect", "p1": [50, 50], "p2": [150, 100], "color": "#ff3b30", "width": 3})
+    canvas.update()
+    before = QRect(overlay._selection)
+    drag_canvas_border(overlay, QPoint(300, 300), [QPoint(320, 285), QPoint(340, 270)])
+    after = QRect(overlay._selection)
+    op = doc.ops[0]
+    check("选择工具：拖空白处 → 整个选区平移 +40/-30，宽高不变",
+          after == before.translated(40, -30) and after.size() == before.size()
+          and not overlay._resizing and canvas._crop_preview is None and overlay.is_editing,
+          f"{before} -> {after}")
+    check("选择工具：平移后画布几何 / 底图尺寸 / 工具栏跟随",
+          canvas.geometry() == after and doc.base.width() == after.width()
+          and doc.base.height() == after.height() and overlay._card_rect == toolbar.geometry()
+          and toolbar.geometry().left() == max(8, min(after.left(), overlay.width() - 8 - toolbar.width())),
+          f"geo={canvas.geometry()} base={doc.base.width()}x{doc.base.height()} tb={toolbar.geometry()}")
+    check("选择工具：平移后标注钉在原屏幕位置（底图坐标按原点差平移）",
+          abs(op["p1"][0] - 10) < 0.01 and abs(op["p1"][1] - 80) < 0.01
+          and abs(op["p2"][0] - 110) < 0.01 and abs(op["p2"][1] - 130) < 0.01,
+          str(op))
+    check("选择工具：平移后重发 edit_started（自动复制用新位置裁剪）",
+          bool(moved_events) and moved_events[-1].width() == after.width()
+          and moved_events[-1].height() == after.height())
+    canvas.undo()
+    app.processEvents()
+    undo_ok = not doc.ops
+    canvas.redo()
+    app.processEvents()
+    redone = doc.ops[0] if doc.ops else {}
+    check("选择工具：平移后撤销 / 重做恢复的标注仍在新坐标系",
+          undo_ok and abs(redone.get("p1", [0, 0])[0] - 10) < 0.01
+          and abs(redone.get("p1", [0, 0])[1] - 80) < 0.01, str(redone.get("p1")))
+    close_overlay(overlay)
+
+    # ---- D4. 平移越界夹取、DPR 1.25 与 scenePosition 坐标
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(40, 30, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    before = QRect(overlay._selection)
+    drag_canvas_border(overlay, QPoint(300, 200), [QPoint(200, 150), QPoint(-500, -400)])
+    after = QRect(overlay._selection)
+    check("选择工具：移动选区越界 → 夹在屏幕内，宽高不变",
+          after == QRect(0, 0, 400, 260) and after.size() == before.size()
+          and canvas.geometry() == after and doc.base.width() == 400,
+          f"{before} -> {after}")
+    close_overlay(overlay)
+
+    overlay, captured, cancelled, gifs = make_overlay(
+        dpr=1.25, selection=QRect(100, 100, 400, 300))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    doc.add({"type": "rect", "p1": [60, 45], "p2": [160, 100], "color": "#ff3b30", "width": 3})
+    canvas.update()
+    r = QRect(overlay._selection)
+    start_ov = r.center()
+    drag_canvas_border(overlay, QPoint(start_ov),
+                       [QPoint(start_ov.x() + 12, start_ov.y() + 8),
+                        QPoint(start_ov.x() + 24, start_ov.y() + 16)])
+    after = QRect(overlay._selection)
+    dxp = int(r.left() * 1.25) - int(after.left() * 1.25)
+    dyp = int(r.top() * 1.25) - int(after.top() * 1.25)
+    op = doc.ops[0] if doc.ops else {}
+    check("DPR1.25：平移选区后底图物理尺寸不变，标注按取整像素差平移",
+          after == r.translated(24, 16) and doc.base.width() == 500 and doc.base.height() == 375
+          and abs(op.get("p1", [0, 0])[0] - (60 + dxp)) < 0.01
+          and abs(op.get("p1", [0, 0])[1] - (45 + dyp)) < 0.01
+          and canvas.geometry() == after and abs(canvas.scale - 0.8) < 1e-6,
+          f"{r} -> {after} dxp={dxp} dyp={dyp} op={op.get('p1')} scale={canvas.scale}")
+    close_overlay(overlay)
+
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    r = QRect(overlay._selection)
+    start = r.center()
+    canvas.mousePressEvent(canvas_event_at(overlay, start))
+    target = QPoint(start.x() + 30, start.y() - 20)
+    canvas.mouseMoveEvent(FakeMouseScene(target, QPointF(4, 4)))
+    check("真实 Qt 事件：平移选区时 scenePosition 抵消画布几何变化后的局部坐标",
+          overlay._resize_rect == r.translated(30, -20), str(overlay._resize_rect))
+    canvas.mouseReleaseEvent(FakeMouseScene(target, QPointF(4, 4)))
+    app.processEvents()
+    check("scenePosition 平移选区松手后选区 / 画布几何 / 底图一致",
+          overlay._selection == r.translated(30, -20)
+          and canvas.geometry() == overlay._selection
+          and doc.base.width() == r.width() and not overlay._resizing,
+          f"sel={overlay._selection} geo={canvas.geometry()}")
+    close_overlay(overlay)
+
+    # ---- D5. 点中标注仍是移动标注；单击空白取消选中、不改选区
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    op = {"type": "rect", "p1": [100, 60], "p2": [220, 140], "color": "#ff3b30", "width": 3}
+    doc.add(op)
+    canvas.update()
+    r = QRect(overlay._selection)
+    center = canvas_point(canvas, 160, 100)
+    canvas.mousePressEvent(FakeMouse(center))
+    canvas.mouseReleaseEvent(FakeMouse(center))
+    app.processEvents()
+    check("选择工具默认：点中标注 → 选中标注，不进入选区移动",
+          canvas._selected_shape is op and not overlay._resizing)
+    canvas.mousePressEvent(FakeMouse(center))
+    canvas.mouseMoveEvent(FakeMouse(QPointF(center.x() + 30, center.y() + 20)))
+    canvas.mouseReleaseEvent(FakeMouse(QPointF(center.x() + 30, center.y() + 20)))
+    app.processEvents()
+    check("选择工具：拖标注移动的是标注本身，选区不动",
+          overlay._selection == r and abs(op["p1"][0] - 130) < 0.02 and abs(op["p1"][1] - 80) < 0.02
+          and abs(op["p2"][0] - 250) < 0.02 and abs(op["p2"][1] - 160) < 0.02, str(op))
+    blank = canvas_point(canvas, 320, 220)
+    canvas.mousePressEvent(FakeMouse(blank))
+    app.processEvents()
+    mid = overlay._resizing
+    canvas.mouseReleaseEvent(FakeMouse(blank))
+    app.processEvents()
+    check("选择工具：单击空白 → 清空选中，不改变选区 / 不卡状态",
+          mid and canvas._selected_shape is None and overlay._selection == r
+          and not overlay._resizing and canvas._crop_preview is None and overlay.is_editing
+          and canvas.cursor().shape() == Qt.SizeAllCursor,
+          f"resizing={overlay._resizing} cursor={canvas.cursor().shape()}")
+    close_overlay(overlay)
+
+    # ---- D6. 选择工具空白处双击仍复制；双击后拖开取消复制
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    r = QRect(overlay._selection)
+    pt_ov = QPoint(300, 230)
+    canvas.mousePressEvent(canvas_event_at(overlay, pt_ov))
+    canvas.mouseReleaseEvent(canvas_event_at(overlay, pt_ov))
+    app.processEvents()
+    check("选择工具：空白处单击不改选区、不复制，仍在编辑",
+          overlay._selection == r and not captured and overlay.is_editing and not overlay._resizing)
+    canvas.mouseDoubleClickEvent(canvas_event_at(overlay, pt_ov))
+    check("选择工具：空白处双击第二下按下阶段不提前关闭", overlay.is_editing and not captured)
+    canvas.mouseReleaseEvent(canvas_event_at(overlay, pt_ov))
+    app.processEvents()
+    check("选择工具：空白处双击 → 复制并关闭，裁剪范围保持原选区",
+          len(captured) == 1 and captured[0][1] == "copy" and not overlay.isVisible()
+          and overlay.last_region == r,
+          f"caps={len(captured)} region={overlay.last_region} r={r}")
+    close_overlay(overlay)
+
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    r = QRect(overlay._selection)
+    pt_ov = QPoint(300, 230)
+    local_pt = canvas_event_at(overlay, pt_ov).position()
+    canvas.mousePressEvent(FakeMouse(local_pt))
+    canvas.mouseReleaseEvent(FakeMouse(local_pt))
+    canvas.mouseDoubleClickEvent(canvas_event_at(overlay, pt_ov))
+    canvas.mouseReleaseEvent(FakeMouse(QPointF(local_pt.x() + 20, local_pt.y())))
+    app.processEvents()
+    check("选择工具：空白处双击后拖开 ≥6px → 取消复制并保持编辑",
+          overlay.is_editing and not captured and overlay._selection == r and not overlay._resizing)
+    close_overlay(overlay)
+
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    r = QRect(overlay._selection)
+    pt_ov = QPoint(300, 230)
+    canvas.mousePressEvent(canvas_event_at(overlay, pt_ov))
+    canvas.mouseMoveEvent(canvas_event_at(overlay, QPoint(pt_ov.x() + 3, pt_ov.y())))
+    canvas.mouseReleaseEvent(canvas_event_at(overlay, QPoint(pt_ov.x() + 3, pt_ov.y())))
+    app.processEvents()
+    check("选择工具：空白处按下后 ≤5px 轻微手抖不触发选区平移（双击容差）",
+          overlay._selection == r and not overlay._resizing and not captured,
+          f"sel={overlay._selection} r={r}")
+    close_overlay(overlay)
+
+    # ---- D6b. 已选标注的控制点（即使伸出标注命中区）仍优先于空白处平移
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    op = {"type": "rect", "p1": [100, 100], "p2": [150, 140], "color": "#ff3b30", "width": 3}
+    doc.add(op)
+    canvas.update()
+    r = QRect(overlay._selection)
+    center = canvas_point(canvas, 125, 120)
+    canvas.mousePressEvent(FakeMouse(center))
+    canvas.mouseReleaseEvent(FakeMouse(center))
+    app.processEvents()
+    handle_pt = QPointF(92, 92)  # 距左上控制点 8px 内，但已在 5px 标注命中区之外
+    canvas.mousePressEvent(FakeMouse(handle_pt))
+    app.processEvents()
+    press_mode = canvas._shape_drag_mode
+    canvas.mouseMoveEvent(FakeMouse(QPointF(80, 80)))
+    canvas.mouseReleaseEvent(FakeMouse(QPointF(80, 80)))
+    app.processEvents()
+    xs = sorted((op["p1"][0], op["p2"][0]))
+    ys = sorted((op["p1"][1], op["p2"][1]))
+    check("选择工具：已选标注控制点优先于空白平移（贴边 / 小目标也不丢）",
+          canvas._selected_shape is op and press_mode == "resize" and overlay._selection == r
+          and abs(xs[0] - 80) < 0.02 and abs(ys[0] - 80) < 0.02
+          and abs(xs[1] - 150) < 0.02 and abs(ys[1] - 140) < 0.02,
+          f"mode={press_mode} p1={op['p1']} p2={op['p2']} sel={overlay._selection}")
+    close_overlay(overlay)
+
+    # ---- D7. 平移过程中快捷键拦截、Esc / 右键取消、切工具自动收尾
+    overlay, captured, cancelled, gifs = make_overlay(selection=QRect(100, 100, 400, 260))
+    overlay._enter_edit()
+    app.processEvents()
+    canvas, toolbar, doc = overlay._canvas, overlay._toolbar, overlay._doc
+    r = QRect(overlay._selection)
+    blank_ov = QPoint(300, 230)
+    canvas.mousePressEvent(canvas_event_at(overlay, blank_ov))
+    canvas.mouseMoveEvent(canvas_event_at(overlay, QPoint(340, 210)))
+    check("选区整体移动中：选区预览已平移但未提交",
+          overlay._resizing and overlay._resize_rect == r.translated(40, -20)
+          and overlay._selection == r, str(overlay._resize_rect))
+    overlay.keyPressEvent(FakeKey(Qt.Key_C, Qt.ControlModifier))
+    overlay.keyPressEvent(FakeKey(Qt.Key_Return))
+    check("选区整体移动中：Ctrl+C / Enter 被忽略（不导出旧选区、不关窗）",
+          not captured and overlay.is_editing, f"caps={len(captured)}")
+    overlay.keyPressEvent(FakeKey(Qt.Key_Escape))
+    app.processEvents()
+    check("选区整体移动中 Esc：恢复原选区、预览清空、仍在编辑",
+          overlay.is_editing and overlay._selection == r and canvas.geometry() == r
+          and not overlay._resizing and canvas._crop_preview is None and not captured
+          and canvas.cursor().shape() == Qt.SizeAllCursor,
+          f"sel={overlay._selection} geo={canvas.geometry()} cursor={canvas.cursor().shape()}")
+    canvas.mousePressEvent(canvas_event_at(overlay, blank_ov))
+    canvas.mouseMoveEvent(canvas_event_at(overlay, QPoint(330, 215)))
+    canvas.mousePressEvent(FakeMouse(
+        canvas_event_at(overlay, QPoint(330, 215)).position(), button=Qt.RightButton))
+    app.processEvents()
+    check("选区整体移动中右键：取消并恢复原选区",
+          overlay.is_editing and overlay._selection == r and canvas.geometry() == r
+          and not overlay._resizing and not captured
+          and canvas.cursor().shape() == Qt.SizeAllCursor,
+          f"sel={overlay._selection} cursor={canvas.cursor().shape()}")
+    canvas.mousePressEvent(canvas_event_at(overlay, blank_ov))
+    canvas.mouseMoveEvent(canvas_event_at(overlay, QPoint(330, 215)))
+    overlay._on_inline_tool("rect")
+    app.processEvents()
+    check("选区整体移动中切换工具：自动取消移动并干净切换",
+          overlay.is_editing and overlay._selection == r and canvas.geometry() == r
+          and not overlay._resizing and canvas.tool == "rect" and canvas._crop_preview is None,
+          f"tool={canvas.tool} sel={overlay._selection}")
+    close_overlay(overlay)
 
     app.processEvents()
     shutil.rmtree(TMP, ignore_errors=True)

@@ -120,6 +120,7 @@ def main() -> int:
     check("点「麦克风」发出 source_requested 并切换单选",
           got_sources == [SOURCE_MICROPHONE] and win.source_mic.isChecked()
           and not win.source_system.isChecked())
+    check("停止按钮默认显示 F3", win.stop_button.text() == "停止 F3")
     win.stop_button.click()
     app.processEvents()
     check("「停止 F3」按钮发出 stop_requested", got_stop == [1])
@@ -142,6 +143,12 @@ def main() -> int:
     cfg["api_key"] = "unit-test-key"
     cfg["subtitle_source"] = SOURCE_SYSTEM
     controller = RealtimeSubtitles(cfg)
+    check("控制器用配置的字幕快捷键初始化停止按钮", controller.window.stop_button.text() == "停止 F3")
+    controller.set_stop_hotkey("alt+s")
+    check("停止按钮跟随字幕快捷键更新", controller.window.stop_button.text() == "停止 ALT + S")
+    controller.set_stop_hotkey("")
+    check("没有生效的字幕热键时按钮只显示「停止」", controller.window.stop_button.text() == "停止")
+    controller.set_stop_hotkey(str(cfg.get("subtitle_hotkey", "f3")))
     seen_subtitles: list[tuple[str, str]] = []
     seen_failed: list[str] = []
     seen_started: list[str] = []
@@ -202,8 +209,8 @@ def main() -> int:
         check("stop 后 active=False、字幕窗隐藏", not controller.active
               and not controller.window.isVisible())
 
-        # 仍用桩 ASR / 翻译，只验证 F3 toggle 的状态切换。
-        check("F3 toggle：未运行 → 开始；运行 → 停止",
+        # 仍用桩 ASR / 翻译，只验证字幕热键回调 toggle 的状态切换。
+        check("字幕 toggle：未运行 → 开始；运行 → 停止",
               controller.toggle() is True and controller.active
               and controller.toggle() is False and not controller.active)
     finally:

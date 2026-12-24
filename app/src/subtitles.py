@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """实时翻译字幕：系统声音 / 麦克风 → DeepSeek ASR → 中英双语字幕。
 
-流程（F3 开关）：
+流程（默认 F3 开关，subtitle_hotkey 可改）：
   soundcard（WASAPI 回环 / 默认麦克风）抓 16 kHz 单声道 PCM
   → SpeechChunker 按静音（约 0.55s）或 4s 连续语音切段
   → DeepSeek 官方 ASR（POST /v1/tools/asr，16-bit PCM WAV）
@@ -30,7 +30,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import styles
-from .utils import logger
+from .config import DEFAULTS
+from .utils import hotkey_display, logger
 
 SAMPLE_RATE = 16000
 BLOCK_FRAMES = 1600                 # 100 ms 一块
@@ -278,7 +279,7 @@ class SubtitleWindow(QWidget):
         )
         self.status_label = QLabel("")
         self.status_label.setObjectName("SubtitleStatus")
-        self.stop_button = QPushButton("停止 F3")
+        self.stop_button = QPushButton()
         self.stop_button.setObjectName("SubtitleStop")
         self.stop_button.setFocusPolicy(Qt.NoFocus)
         self.stop_button.setCursor(Qt.PointingHandCursor)
@@ -289,6 +290,7 @@ class SubtitleWindow(QWidget):
         top.addStretch(1)
         top.addWidget(self.status_label)
         top.addWidget(self.stop_button)
+        self.set_stop_hotkey(str(DEFAULTS["subtitle_hotkey"]))
         root.addLayout(top)
 
         self.original_label = QLabel("正在聆听…")
@@ -306,6 +308,10 @@ class SubtitleWindow(QWidget):
         self.place()
 
     # ------------------------------------------------------------------ 状态
+    def set_stop_hotkey(self, hotkey: str) -> None:
+        label = hotkey_display(str(hotkey or ""))
+        self.stop_button.setText(f"停止 {label}" if label else "停止")
+
     def set_source(self, source: str) -> None:
         self._source = normalize_source(source)
         self.source_system.setChecked(self._source == SOURCE_SYSTEM)
@@ -455,6 +461,7 @@ class RealtimeSubtitles(QObject):
         self._capture_thread: threading.Thread | None = None
         self._process_thread: threading.Thread | None = None
         self.window = SubtitleWindow()
+        self.set_stop_hotkey(str(cfg.get("subtitle_hotkey", DEFAULTS["subtitle_hotkey"]) or DEFAULTS["subtitle_hotkey"]))
         self.window.set_source(self._source)
         self.window.source_requested.connect(self.set_source)
         self.window.stop_requested.connect(self.stop)
@@ -471,8 +478,11 @@ class RealtimeSubtitles(QObject):
     def source(self) -> str:
         return self._source
 
+    def set_stop_hotkey(self, hotkey: str) -> None:
+        self.window.set_stop_hotkey(hotkey)
+
     def toggle(self) -> bool:
-        """F3：未运行 → 开始；正在运行 → 停止。"""
+        """默认 F3：未运行 → 开始；正在运行 → 停止。"""
         if self._active:
             self.stop()
             return False

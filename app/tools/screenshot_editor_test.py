@@ -158,6 +158,11 @@ def main() -> int:
     check("画布等比适配屏幕", 0.05 <= canvas.scale <= 1.0 and canvas.width() > 0 and canvas.height() > 0,
           f"scale={canvas.scale:.2f} {canvas.width()}x{canvas.height()}")
     check("编辑器窗口尺寸不超过屏幕", editor.width() <= 1920 and editor.height() <= 1200)
+    check("独立编辑器默认选中「选择」工具（箭头光标）",
+          canvas.tool == "select" and editor._tool_buttons["select"].isChecked()
+          and not editor._tool_buttons["rect"].isChecked()
+          and canvas.cursor().shape() == Qt.ArrowCursor,
+          f"tool={canvas.tool} cursor={canvas.cursor().shape()}")
 
     def wpos(x, y):
         return QPointF(x * canvas.scale, y * canvas.scale)
@@ -389,11 +394,17 @@ def main() -> int:
     editor10.finished.connect(lambda pix, act: seen10.append(act))
     editor10._select_tool("step")
     canvas10 = editor10.canvas
-    canvas10.mousePressEvent(FakeMouse(QPointF(50 * canvas10.scale, 50 * canvas10.scale)))
-    canvas10.mouseReleaseEvent(FakeMouse(QPointF(50 * canvas10.scale, 50 * canvas10.scale)))
-    canvas10.mouseDoubleClickEvent(FakeMouse(QPointF(60 * canvas10.scale, 60 * canvas10.scale)))
+    point10 = QPointF(50 * canvas10.scale, 50 * canvas10.scale)
+    canvas10.mousePressEvent(FakeMouse(point10))
+    canvas10.mouseReleaseEvent(FakeMouse(point10))
+    check("序号工具：单击仍生成序号 1", len(editor10.doc.ops) == 1
+          and editor10.doc.ops[0].get("number") == 1)
+    canvas10.mouseDoubleClickEvent(FakeMouse(point10))
+    canvas10.mouseReleaseEvent(FakeMouse(point10))
     app.processEvents()
-    check("序号工具双击不触发复制（仍用于连续标号）", not seen10)
+    check("序号工具下双击也复制并关闭，且不留下临时序号",
+          seen10 == ["copy"] and not editor10.isVisible()
+          and not editor10.doc.ops, f"{seen10} ops={editor10.doc.ops}")
     editor10._cancel()
     editor10.deleteLater()
 

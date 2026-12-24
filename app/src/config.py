@@ -51,9 +51,11 @@ DEFAULTS: dict = {
     "hotkey": "f1",
     "hotkey_f1_migrated": False,
     "translate_hotkey": "ctrl+alt+t",
-    #: F2：把当前剪贴板图片钉到桌面；F3：开始/停止实时翻译字幕。
-    "pin_hotkey": "f2",
+    #: 2026-12-22 起：F4 把当前剪贴板图片钉到桌面；实时字幕仍是 F3。
+    #: 旧默认 F2 的一次性迁移见 load() 的 pin_f4_migrated。
+    "pin_hotkey": "f4",
     "subtitle_hotkey": "f3",
+    "pin_f4_migrated": False,
     #: 实时字幕输入源："system"（系统声音回环）或 "microphone"（默认麦克风）。
     "subtitle_source": "system",
     # GIF 录制：帧率与最长时长（秒）。键列在 DEFAULTS 里，用户手改 config.json 后能保留。
@@ -582,7 +584,36 @@ class Config:
             self._data["hotkey"] = "f1"
             migrated = True
         self._data["hotkey_f1_migrated"] = True
-        if migrated:
+
+        # 2026-12-22：剪贴板贴图默认从 F2 改为 F4；实时字幕仍为 F3。
+        # 只迁移尚未迁移、仍是旧默认的贴图键，保留自定义值。目标键 F4 已被其它
+        # 功能占用时保留旧默认 F2，避免制造新的双绑定。迁移后立刻写盘。
+        raw_pin = data.get("pin_hotkey") if "pin_hotkey" in data else ""
+        pin = str(raw_pin or "").strip().lower().replace(" ", "")
+        occupied = {
+            str(self._data.get(key) or "").strip().lower().replace(" ", "")
+            for key in ("hotkey", "translate_hotkey", "subtitle_hotkey")
+        }
+        pin_marker_missing = not bool(self._data.get("pin_f4_migrated", False))
+        pin_changed = False
+        if pin_marker_missing and pin in ("", "f2"):
+            target = "f2" if "f4" in occupied else DEFAULTS["pin_hotkey"]
+            if self._data.get("pin_hotkey") != target:
+                self._data["pin_hotkey"] = target
+                pin_changed = True
+        self._data["pin_f4_migrated"] = True
+        # 显式空串也给确定值（设置页/热键注册处的回落不再兜底）。
+        if not str(self._data.get("pin_hotkey") or "").strip():
+            target = "f2" if "f4" in occupied else DEFAULTS["pin_hotkey"]
+            if self._data.get("pin_hotkey") != target:
+                self._data["pin_hotkey"] = target
+                pin_changed = True
+        if not str(self._data.get("subtitle_hotkey") or "").strip():
+            target = DEFAULTS["subtitle_hotkey"]
+            if self._data.get("subtitle_hotkey") != target:
+                self._data["subtitle_hotkey"] = target
+                pin_changed = True
+        if migrated or pin_changed or (pin_marker_missing and self.path.exists()):
             # 旧默认迁移后立刻写盘，别等退出时才落盘（进程被强杀会丢标记）。
             self.save()
 

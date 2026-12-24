@@ -121,9 +121,30 @@ def main() -> int:
               for name, spec in controller.hooks._hotkeys),
           str([(n, s["key"]) for n, s in controller.hooks._hotkeys]))
     keys_registered = {name: spec["key"] for name, spec in controller.hooks._hotkeys}
-    check("应用还注册了 F2 贴剪贴板图片 / F3 实时字幕（均无修饰）",
-          keys_registered.get("pin_clipboard") == "f2"
+    check("应用注册了 F4 贴剪贴板图片 / F3 实时字幕",
+          keys_registered.get("pin_clipboard") == "f4"
           and keys_registered.get("subtitles") == "f3")
+    check("贴图与字幕快捷键均无修饰键",
+          not any(spec[mod] for name, spec in controller.hooks._hotkeys
+                  if name in ("pin_clipboard", "subtitles")
+                  for mod in ("ctrl", "alt", "shift", "win")))
+    check("字幕窗停止按钮显示当前默认快捷键 F3",
+          controller.subtitles.window.stop_button.text() == "停止 F3")
+    controller.cfg["subtitle_hotkey"] = "f4"  # 用户把字幕改成与贴图相同的键
+    rejected_label = controller.hooks.set_hotkeys([
+        ("screenshot", "f1"), ("translate_selection", "ctrl+alt+t"),
+        ("pin_clipboard", "f4"), ("subtitles", "f4"),
+    ])
+    controller._sync_subtitle_hotkey_label()
+    check("字幕新键被拒时按钮仍显示实际生效的旧 F3",
+          len(rejected_label) == 1 and controller.subtitles.window.stop_button.text() == "停止 F3",
+          f"rejected={rejected_label} label={controller.subtitles.window.stop_button.text()!r}")
+    controller.cfg["subtitle_hotkey"] = "f3"
+    controller.hooks.set_hotkeys([
+        ("screenshot", "f1"), ("translate_selection", "ctrl+alt+t"),
+        ("pin_clipboard", "f4"), ("subtitles", "f3"),
+    ])
+    controller._sync_subtitle_hotkey_label()
 
     # ------------------------------------------------ 原始截图 → 钉桌面
     controller._on_screenshot(pixmap, "pin")
@@ -152,7 +173,10 @@ def main() -> int:
           and controller._editor is None
           and overlay._canvas is not None and overlay._toolbar is not None
           and overlay._canvas.parent() is overlay and overlay._toolbar.parent() is overlay
-          and overlay._canvas.geometry() == inline_region)
+          and overlay._canvas.geometry() == inline_region
+          and overlay._canvas.tool == "select"
+          and overlay._toolbar.tool_buttons["select"].isChecked()
+          and not overlay._toolbar.tool_buttons["rect"].isChecked())
     check("内联标注不产生任何额外的顶层编辑窗口",
           not any(w is not overlay and type(w).__name__ == "ScreenshotEditor" and w.isVisible()
                   for w in QApplication.topLevelWidgets()))
@@ -199,8 +223,8 @@ def main() -> int:
               and controller._editor is None and controller.pin_manager.count == 1)
         pinned = controller.pin_manager.pins()[0] if controller.pin_manager.pins() else None
         check("「钉在桌面」的位置与大小沿用原选区全局坐标",
-              pinned is not None and pinned.geometry() == inline_region,
-              f"{pinned.geometry() if pinned else '无'} vs {inline_region}")
+              pinned is not None and pinned.content_geometry() == inline_region,
+              f"{pinned.content_geometry() if pinned else '无'} vs {inline_region}")
         if pinned is not None:
             # 图片里矩形边框区域应出现红色像素（标注被合成进贴图）；边框有 4px 线宽，取整块区域
             red_pixels = sum(
@@ -296,9 +320,9 @@ def main() -> int:
         app.processEvents()
         pinned = controller.pin_manager.pins()[0] if controller.pin_manager.pins() else None
         check("内联「钉在桌面」窗口几何 = 原截图屏幕位置与大小",
-              pinned is not None and pinned.geometry() == origin_region
+              pinned is not None and pinned.content_geometry() == origin_region
               and overlay._canvas is None and controller._editor is None,
-              f"{pinned.geometry() if pinned else '无'} vs {origin_region}")
+              f"{pinned.content_geometry() if pinned else '无'} vs {origin_region}")
         if pinned is not None:
             pinned.keyPressEvent(FakeKey(Qt.Key_Escape))
             app.processEvents()
@@ -306,7 +330,7 @@ def main() -> int:
         check("内联「钉在桌面」窗口几何 = 原截图屏幕位置与大小", False, "未进入内联标注")
     check("原位置钉桌面测试清理完成", controller.pin_manager.count == 0)
 
-    # ------------------------------------------------ 单击桌面贴图：进入可标注的完整工具栏
+    # ------------------------------------------------ 单击桌面贴图：立即弹出旁置轻量工具栏
     from PySide6.QtCore import QPoint
     from PySide6.QtTest import QTest
     from src import screenshot as screenshot_module
@@ -320,19 +344,33 @@ def main() -> int:
     pin_click = controller.pin_manager.add_pin(pixmap, geometry=origin_region)
     app.processEvents()
     QTest.mouseClick(pin_click, Qt.LeftButton, pos=QPoint(20, 20))
-    # 单击要等系统双击间隔才确认（双击仍是关闭），别漏了这层延迟。
-    QTest.qWait(QApplication.doubleClickInterval() + 80)
     app.processEvents()
     ed = controller.overlay
-    bar = ed._toolbar
-    check("单击贴图（等过双击判定）进入内联标注 + 完整三行工具栏",
-          ed.isVisible() and ed.is_editing and bar is not None
+    quick = controller.pin_toolbar
+    bar = quick.bar
+    check("单击贴图立即弹出轻量工具栏（不盖全屏、不等双击间隔）",
+          quick.isVisible() and not ed.isVisible()
           and type(bar).__name__ == "ScreenshotInlineToolbar"
           and set(bar.action_buttons) == {"translate", "text", "record", "chat",
                                           "pin", "gif", "save"}
           and "text" in bar.tool_buttons and "pen" in bar.tool_buttons
-          and controller._pin_edit_id == pin_click.pin_id,
-          f"editing={ed.is_editing} buttons={sorted(getattr(bar, 'action_buttons', {}))}")
+          and not bar.action_buttons["pin"].isEnabled()
+          and controller._pin_toolbar_pin_id == pin_click.pin_id
+          and controller._pin_edit_id is None,
+          f"quick={quick.isVisible()} overlay={ed.isVisible()} buttons={sorted(bar.action_buttons)}")
+
+    # 轻量工具栏里改色 / 线宽，再点「箭头」→ 进入完整画布并带上所选样式
+    bar.select_color("#0a84ff", emit=True)
+    bar.width_spin.setValue(5)
+    bar.tool_buttons["arrow"].click()
+    pump(0.2)  # 工具栏隐藏后等 ~80ms 让 DWM 清帧，再抓底图进画布
+    check("点轻量工具栏的标注工具才进入画布，并带上所选工具 / 颜色 / 线宽",
+          ed.isVisible() and ed.is_editing and ed._toolbar is not None
+          and ed._canvas is not None and ed._canvas.tool == "arrow"
+          and ed._canvas.color == "#0a84ff" and ed._canvas.width_value == 5
+          and controller._pin_edit_id == pin_click.pin_id and not quick.isVisible(),
+          f"tool={getattr(ed._canvas, 'tool', None)} color={getattr(ed._canvas, 'color', None)}"
+          f" width={getattr(ed._canvas, 'width_value', None)}")
     check("贴图标注底图来自贴图原图（不是屏幕上的悬停边框）",
           ed._doc is not None and ed._doc.base.width() > 0
           and ed._doc.base.pixelColor(10, 10).name() != "#20303f",
@@ -340,12 +378,70 @@ def main() -> int:
     ed.cancel()
     app.processEvents()
     check("取消贴图标注：原贴图保留、编辑来源清空",
-          not ed.isVisible() and controller.pin_manager.count == 1
+          not ed.isVisible() and ed._canvas is None and ed._toolbar is None
+          and controller.pin_manager.count == 1
           and controller.pin_manager.get(pin_click.pin_id) is pin_click
           and controller._pin_edit_id is None)
+
+    # 再点同一张贴图：收起工具栏（不重进画布、不删贴图）
     QTest.mouseClick(pin_click, Qt.LeftButton, pos=QPoint(20, 20))
-    QTest.qWait(QApplication.doubleClickInterval() + 80)
     app.processEvents()
+    second_visible = quick.isVisible()
+    QTest.qWait(QApplication.doubleClickInterval() + 80)
+    QTest.mouseClick(pin_click, Qt.LeftButton, pos=QPoint(20, 20))
+    app.processEvents()
+    check("再点同一张贴图收起工具栏，不重进画布",
+          second_visible and not quick.isVisible() and not ed.isVisible()
+          and controller.pin_manager.get(pin_click.pin_id) is pin_click,
+          f"shown={second_visible} quick={quick.isVisible()} overlay={ed.isVisible()}")
+
+    # 工具栏开着时，焦点在贴图上按 Esc：第一次只收工具栏，贴图不删
+    QTest.mouseClick(pin_click, Qt.LeftButton, pos=QPoint(20, 20))
+    app.processEvents()
+    esc_before = quick.isVisible()
+    QTest.keyClick(pin_click, Qt.Key_Escape)
+    app.processEvents()
+    check("Esc 先收起贴图工具栏（贴图仍保留）",
+          esc_before and not quick.isVisible() and not ed.isVisible()
+          and controller.pin_manager.get(pin_click.pin_id) is pin_click,
+          f"before={esc_before} quick={quick.isVisible()}")
+    check("轻量工具栏刚弹出时工具高亮为空",
+          not any(button.isChecked() for button in bar.tool_buttons.values()))
+
+    # 轻量工具栏的文本 / 输出动作直接作用于贴图图片，不进画布（以「保存」为例）
+    before_save = set((DATA / "captures").glob("capture-*.png")) if (DATA / "captures").exists() else set()
+    QTest.mouseClick(pin_click, Qt.LeftButton, pos=QPoint(20, 20))
+    app.processEvents()
+    quick_save_visible = quick.isVisible()
+    bar.action_buttons["save"].click()
+    app.processEvents()
+    after_save = set((DATA / "captures").glob("capture-*.png"))
+    check("贴图工具栏「保存」直接保存贴图图片：不进画布、不移除贴图、工具栏收起",
+          quick_save_visible and len(after_save - before_save) == 1
+          and not quick.isVisible() and not ed.isVisible()
+          and controller.pin_manager.get(pin_click.pin_id) is pin_click)
+
+    # 贴图右上角「标注」按钮：直接进完整画布（不经过轻量工具栏）
+    QTest.mouseClick(pin_click, Qt.LeftButton, pos=QPoint(20, 20))
+    app.processEvents()
+    pin_click._hover = True
+    pin_click._annot_hover = True
+    annotate_center = pin_click._annotate_button_rect().center()
+    QTest.mouseClick(pin_click, Qt.LeftButton, pos=annotate_center)
+    pump(0.2)
+    check("点贴图右上角标注按钮直接进入完整画布（轻量工具栏已收起）",
+          ed.isVisible() and ed.is_editing and controller._pin_edit_id == pin_click.pin_id
+          and not quick.isVisible() and ed._canvas is not None
+          and ed._canvas.tool == "select",
+          f"editing={ed.is_editing} pin_edit={controller._pin_edit_id} quick={quick.isVisible()}")
+    ed.cancel()
+    app.processEvents()
+    check("标注取消后原贴图仍在", controller.pin_manager.get(pin_click.pin_id) is pin_click)
+
+    QTest.mouseClick(pin_click, Qt.LeftButton, pos=QPoint(20, 20))
+    app.processEvents()
+    bar.tool_buttons["rect"].click()
+    pump(0.2)
     reentered = controller.overlay.is_editing
     if reentered and controller.overlay._doc is not None:
         controller.overlay._doc.add({"type": "rect", "p1": [10, 10], "p2": [80, 60],
@@ -355,7 +451,7 @@ def main() -> int:
     new_pin = controller.pin_manager.pins()[0] if controller.pin_manager.pins() else None
     check("贴图标注后再点小图钉：替换原贴图（只保留一张，几何不变）",
           reentered and controller.pin_manager.count == 1 and new_pin is not None
-          and new_pin.pin_id != pin_click.pin_id and new_pin.geometry() == origin_region,
+          and new_pin.pin_id != pin_click.pin_id and new_pin.content_geometry() == origin_region,
           f"count={controller.pin_manager.count} new={getattr(new_pin, 'pin_id', None)}")
     if new_pin is not None:
         new_pin.keyPressEvent(FakeKey(Qt.Key_Escape))
@@ -363,25 +459,25 @@ def main() -> int:
     screenshot_module.grab_virtual_background = orig_grab
     check("贴图标注测试清理完成", controller.pin_manager.count == 0 and not ed.isVisible())
 
-    # ------------------------------------------------ F2：把当前剪贴板图片钉在桌面
+    # ------------------------------------------------ F4：把当前剪贴板图片钉在桌面
     controller.toolbar.hide_toolbar()
     clip_image = pixmap.toImage()
     QApplication.clipboard().setImage(clip_image)
     app.processEvents()
-    f2_ok = controller.pin_clipboard_image()
+    pin_ok = controller.pin_clipboard_image()
     app.processEvents()
-    f2_pins = controller.pin_manager.pins()
-    check("F2：当前剪贴板图片钉到桌面（居中、图片尺寸一致）",
-          f2_ok and len(f2_pins) == 1 and f2_pins[0].isVisible()
-          and f2_pins[0].image().size() == clip_image.size(),
-          f"count={len(f2_pins)}")
-    if f2_pins:
-        f2_pins[0].keyPressEvent(FakeKey(Qt.Key_Escape))
+    pin_windows = controller.pin_manager.pins()
+    check("F4：当前剪贴板图片钉到桌面（居中、图片尺寸一致）",
+          pin_ok and len(pin_windows) == 1 and pin_windows[0].isVisible()
+          and pin_windows[0].image().size() == clip_image.size(),
+          f"count={len(pin_windows)}")
+    if pin_windows:
+        pin_windows[0].keyPressEvent(FakeKey(Qt.Key_Escape))
         app.processEvents()
     QApplication.clipboard().setText("not-an-image")
     app.processEvents()
     before_count = controller.pin_manager.count
-    check("F2：剪贴板里不是图片时不创建贴图并返回 False",
+    check("F4：剪贴板里不是图片时不创建贴图并返回 False",
           controller.pin_clipboard_image() is False
           and controller.pin_manager.count == before_count)
 
