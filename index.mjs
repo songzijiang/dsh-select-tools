@@ -33,7 +33,7 @@ export const name = 'dsh-select-tools'
  * 进程托管与定时轮询是硬需求；webServer/tools 给「日历 · 待办 · 收藏」那半边用
  * （面板路由与 agent 工具），会话/工作区/命令服务仍用可选获取，缺失时只降级不阻塞加载。
  */
-export const inject = ['subprocess', 'timer', 'webServer', 'tools']
+export const inject = ['subprocess', 'std:timer', 'webServer', 'tools']
 
 export function apply(ctx, rawConfig) {
   const config = parseConfig(rawConfig)

@@ -375,7 +375,7 @@ dsh 节点侧插件宿主进程（**不是 Electron 主进程**）
 | 现象 | 先看哪 |
 | --- | --- |
 | 划词不弹工具栏 | 插件是否 active；`~/.dsh/dsh-select-tools.log` 有没有"已拉起划词工具"；`%LOCALAPPDATA%\SelectTools\select-tools.log` |
-| 插件没激活 | 插件日志里的报错；profile 里 `fiberPhase` 是否 `failed`；`cordis.patch.yml` 的 entry 级 `inject` 是否含 `subprocess` / `timer` / `webServer` / `tools` |
+| 插件没激活 | 插件日志里的报错；profile 里 `fiberPhase` 是否 `failed`；`cordis.patch.yml` 的 entry 级 `inject` 是否含 `subprocess` / `std:timer` / `webServer` / `tools` |
 | 侧栏没有「日历 · 待办 · 收藏」入口 | 插件是否 active；`lib/client.js` 是否随包（`package.json` 的 `dsh.client`）；页面有没有 `__DSH_SELECT_TOOLS_TOKEN__`；日志里 `已注册路由 /api/select-tools/hub` |
 | 面板里日历读不到 | 设置里「CalDAV 账号」是否验证过；日志里 `[hub]` 开头的报错；断网时会回退缓存并标 `source=cache` |
 | 待办/收藏改完手机端看不到 | `$DSH_HOME/dsh-personal-hub-sync.json` 是否堆积（host 没在跑）；面板设置里的「写操作上传延迟」；`hub_storage action=sync` 手动推一次 |
@@ -474,6 +474,12 @@ python tools\toolbar_copy_test.py     # 复制按钮与剪贴板恢复的竞态�
 插件只按 npm registry 分发，安装和升级都交给 DSH 自带的插件管理（npm）：在 DSH 的插件页手动更新，或由 agent 通过 `plugin_manager` 更新到新版本。版本查询、兼容性检查、失败回滚由 DSH 负责。
 
 插件自身不检查版本、不自动更新：没有升级开关或按钮，没有 `autoUpdate` 相关配置，`/select-tools` 没有 `update` 子命令，也不维护 `select-tools-update.json`。
+
+### 0.9.9 兼容
+
+- 适配 DSH 0.4.0-rc.1：定时器服务注入键从 `timer` 改为 `std:timer`。
+- 声明 `engines.dsh: ^0.4.0-rc.1`。
+- 截图 / GIF 录制前不再隐藏翻译结果窗，结果窗可被截进图里（详见 `app/README.md`）。
 
 ### 0.9.8 修复与改进
 

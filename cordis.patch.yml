@@ -52,12 +52,12 @@
         webdavRemoteDir: daily
         todoFile: 收件箱.md
         favoritesDir: 收藏
-# entry 级依赖声明：ctx.interval / ctx.timeout 属于 timer 服务，路由与工具分别属于
+# entry 级依赖声明：ctx.interval / ctx.timeout 属于 std:timer 服务（DSH 0.4 起服务键改名），路由与工具分别属于
 # webServer / tools 服务。（插件的 index.mjs 里也导出了同名的 `inject`；这里再写一遍是
 # 为了让已在运行的宿主在 patch 层就能补上依赖，不必等重载插件模块。）
 - id: dsh-select-tools
   inject:
     - subprocess
-    - timer
+    - std:timer
     - webServer
     - tools
