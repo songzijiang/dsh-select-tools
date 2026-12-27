@@ -286,6 +286,10 @@ Markdown 上色用的是可嵌入的 HTML `<span>`（GitHub/多数编辑器支�
   避免同级 topmost 的气泡 / 提示盖在冻结画面上或被抓进底图。DSH 会话状态照常累积（`_dsh_sessions` 不清），
   取消 / 完成截图后自动恢复重画；抑制期间被丢掉的 Toast 不补发。Windows 系统 toast（ShellExperienceHost）
   在更高的通知带，不在这一机制范围内。
+- **F1 不隐藏翻译结果窗**（2026-12-24）：抓屏前不再对结果窗调用 `hide()`，翻译窗/取字窗保持显示，
+  冻结底图与最终截图都能把它截进去；截图 / 录 GIF 的取消、复制、保存、贴图、记录、发给 DSH 后它都还在原位
+  （录 GIF 期间同样不隐藏）。截图翻译 / 仅取文字直接由新结果接管同一个结果窗；
+  截图前没开结果窗的仍不会凭空弹出。
 - **多屏 / 跨屏（0.9.6）**：不再 `showFullScreen()` 单屏。`desktop_screen_layout()` 从 Win32
   `EnumDisplayMonitors` 取各屏物理 `rcMonitor/rcWork`，统一除以所有屏里最大的 DPR，得到无缝的
   浮层逻辑平面（本机实测 3584×2016、底图 4480×2520@1.25，原生窗口覆盖全部物理桌面）。
@@ -1089,6 +1093,7 @@ python tools\gif_recorder_test.py     # GIF 录制：外框/自动复制/暂停�
 python tools\screenshot_hotkey_test.py # 默认 F1 / 旧默认迁移 / 无修饰功能键匹配 / Esc 兜底（60 项）
 python tools\screenshot_features_integration_test.py # 截图功能接线：内联标注、F1 重开、Esc 兜底、原位贴图、贴图再编辑、F4、GIF 区域（67 项）
 python tools\screenshot_notification_suppression_test.py # 截图期间气泡/Toast 抑制：准备期→浮层显示→重截→完成/取消/失败恢复、贴图交错与 resident 清空（32 项）
+python tools\screenshot_panel_visibility_test.py # F1 不隐藏翻译结果窗：抓屏时可见可截、取消/复制/重截/钉住/流式仍保留
 python tools\subtitles_test.py        # 实时翻译字幕：切段/WAV/字幕窗/来源切换/控制器桩链路（27 项）
 ```
 

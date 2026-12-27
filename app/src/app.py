@@ -1685,7 +1685,7 @@ class SelectionToolsApp(QObject):
             self.overlay.cancel()
             self.toolbar.hide_toolbar()
             self._hide_pin_toolbar()
-            self.panel.hide()
+            # 结果窗（翻译窗）保持显示：截图要能把它一起截进去，不能收起。
             self._begin_overlay_timer.start(120)
             return
         if self.gif_recorder.state != "idle":
@@ -1713,7 +1713,7 @@ class SelectionToolsApp(QObject):
                 logger.debug("关闭旧截图编辑器失败", exc_info=True)
         self.toolbar.hide_toolbar()
         self._hide_pin_toolbar()
-        self.panel.hide()
+        # 结果窗（翻译窗）不收起：用户要能把它截进图里。
         # 抓屏前先把自家的气泡 / Toast 收走并压住，免得它们被冻进新底图。
         self._f1_preparing = True
         self._sync_overlay_popup_suppression()
@@ -2159,7 +2159,7 @@ class SelectionToolsApp(QObject):
         self._pin_edit_id = None
         self._hide_pin_toolbar()
         self.toolbar.hide_toolbar()
-        self.panel.hide()
+        # 结果窗保持显示：GIF 录制要把翻译窗等画面也录进去，不能收起。
         if not self.gif_recorder.start(region):
             logger.info("GIF 录制未能开始：%sx%s", region.width(), region.height())
 
